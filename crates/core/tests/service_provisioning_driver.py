@@ -428,7 +428,11 @@ class Engine:
         # mutable context for each mutation could silently select another daemon.
         self.prefix = ["--host", endpoint]
         socket = self.unit("docker.socket", ("Listen",), deadline)
-        need(socket == {"Id": "docker.socket", "LoadState": "loaded",
+        # systemd reports a triggered socket as running while its service is
+        # active. The same fixed listener and service/job identity gates apply
+        # to both cold and warm entry.
+        need(socket["SubState"] in {"listening", "running"}
+             and {**socket, "SubState": "listening"} == {"Id": "docker.socket", "LoadState": "loaded",
                         "ActiveState": "active", "SubState": "listening",
                         "Listen": "/run/docker.sock (Stream)"}, "managed_docker_socket_unready")
         info = self.ready(deadline)

@@ -960,10 +960,21 @@ class CommandTests(unittest.TestCase):
                 return json.dumps([{"Endpoints": {"docker": {"Host": "unix:///run/docker.sock"}}}])
             return json.dumps({"ID": "one", "OSType": "linux", "OperatingSystem": "Linux", "Architecture": "x86_64"})
 
-        with patch.object(driver.Engine, "call", reply), patch.object(driver.shutil, "which", return_value="docker"), patch.dict(os.environ, {}, clear=True):
-            engine = driver.Engine()
-            self.assertEqual(engine.prefix, ["--host", "unix:///run/docker.sock"])
-            self.assertEqual(engine.identity["context"], "selected")
+        for substate in ("listening", "running", "dead", "failed", "unknown"):
+            with self.subTest(socket_substate=substate):
+                def unit(instance, name, extra, deadline):
+                    value = fake_unit(instance, name, extra, deadline)
+                    if name == "docker.socket":
+                        value["SubState"] = substate
+                    return value
+                with patch.object(driver.Engine, "unit", unit), patch.object(driver.Engine, "call", reply), patch.object(driver.shutil, "which", return_value="docker"), patch.dict(os.environ, {}, clear=True):
+                    if substate in {"listening", "running"}:
+                        engine = driver.Engine()
+                        self.assertEqual(engine.prefix, ["--host", "unix:///run/docker.sock"])
+                        self.assertEqual(engine.identity["context"], "selected")
+                    else:
+                        with self.assertRaisesRegex(driver.Hold, "managed_docker_socket_unready"):
+                            driver.Engine()
 
     def test_remote_configured_endpoint_is_denied(self):
         def reply(_self, args, **kwargs):
