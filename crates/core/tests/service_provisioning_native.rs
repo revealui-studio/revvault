@@ -895,7 +895,11 @@ fn native_service_provisioning_and_kernel_denial() {
     // Root's generic CLI and constructor cannot adopt service custody via
     // ordinary personal configuration, even when the target already exists.
     assert!(PassageStore::open(policy.config()).is_err());
-    for command in [vec!["set", "--force", selected], vec!["delete", selected]] {
+    // Null stdin must reach store authorization, not cancel an interactive delete.
+    for (label, command) in [
+        ("set --force", vec!["set", "--force", selected]),
+        ("delete --force", vec!["delete", "--force", selected]),
+    ] {
         let output = Command::new("/usr/local/bin/revvault")
             .args(command)
             .env("REVVAULT_STORE", policy.config().store_dir)
@@ -903,11 +907,19 @@ fn native_service_provisioning_and_kernel_denial() {
             .stdin(Stdio::null())
             .output()
             .unwrap();
-        assert!(!output.status.success());
+        let status = (output.status.code(), output.status.signal());
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("revvault_service_capability_denied")
+            !output.status.success(),
+            "{label}: generic CLI denial probe succeeded (exit code, signal): {status:?}"
         );
-        assert_eq!(fs::read(&ciphertext).unwrap(), original_ciphertext);
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("revvault_service_capability_denied"),
+            "{label}: generic CLI capability denial missing (exit code, signal): {status:?}"
+        );
+        assert!(
+            fs::read(&ciphertext).unwrap() == original_ciphertext,
+            "{label}: generic CLI denial changed ciphertext (exit code, signal): {status:?}"
+        );
     }
 
     assert!(scoped.set(selected, b"replacement-denied").is_err());

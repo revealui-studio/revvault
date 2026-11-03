@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shlex
 from pathlib import Path
 import tempfile
@@ -1045,6 +1046,28 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(profile(fixture, "test"), expected)
         self.assertIn("/app/target/" + expected + "/revvault", fixture)
         self.assertIn("/app/target/" + expected + "/deps/service_provisioning_native-", fixture)
+
+    def test_null_stdin_destructive_denial_probes_cannot_cancel_before_authorization(self):
+        # This structural conformance gate covers the actual expensive native
+        # fixture's command vectors. It does not claim to execute that fixture.
+        source = (driver.ROOT / "crates/core/tests/service_provisioning_native.rs").read_text()
+        block = source.split("// Root's generic CLI and constructor cannot adopt service custody", 1)[1]
+        block = block.split("assert!(scoped.set", 1)[0]
+        rows = re.findall(r'\("([^"\n]+)",\s*vec!\[([^\]]+)\]\)', block)
+        self.assertTrue(rows, "generic CLI denial probes must remain inspectable")
+        commands = {}
+        for label, raw in rows:
+            tokens = re.findall(r'"([^"\n]+)"|\b(selected)\b', raw)
+            command = [literal or selected for literal, selected in tokens]
+            self.assertNotIn(command[0], commands, "denial probe command must be unambiguous")
+            commands[command[0]] = command
+            if command[0] in {"set", "delete"}:
+                self.assertIn("--force", command,
+                              "null stdin must reach authorization rather than cancel an interactive probe")
+                self.assertEqual(command[-1], "selected")
+                self.assertEqual(label, command[0] + " --force")
+        self.assertEqual(set(commands), {"set", "delete"})
+        self.assertIn('.stdin(Stdio::null())', block)
 
     def test_snapshot_returns_complete_captured_manifest(self):
         archive_hash, manifest = driver.source_snapshot(self.root, self.root / "snapshot.tar")
