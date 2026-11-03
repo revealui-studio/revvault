@@ -149,6 +149,38 @@ class FakeEngine:
         raise AssertionError(args)
 
 
+def empty_state(**changes):
+    value = {"schema": 2, "fixture": "revvault-native-service-custody", "run": "a" * 32,
+             "status": "HOLD", "engine": FakeEngine().identity, "source": None, "image": None,
+             "containers": {}, "volumes": {}, "provider_admission": "held"}
+    value.update(changes)
+    if value["source"] is not None and "source_manifest" not in changes:
+        value["source_manifest"] = synthetic_manifest()
+    if value["image"] is not None and "build" not in changes:
+        value["build"] = {"intent": True, "confirmed": True}
+    return value
+
+
+def synthetic_manifest():
+    return {path: {"sha256": "d" * 64, "size": 0, "mode": 0o644}
+            for path in ("Cargo.toml", "Cargo.lock", driver.DOCKERFILE)}
+
+
+def service_state(**changes):
+    value = {"Id": "docker.service", "LoadState": "loaded", "ActiveState": "active",
+             "SubState": "running", "MainPID": "123", "ControlPID": "0", "Job": "",
+             "InvocationID": "a" * 32, "Result": "success"}
+    value.update(changes)
+    return value
+
+
+def fake_unit(_self, name, extra, deadline):
+    if name == "docker.socket":
+        return {"Id": name, "LoadState": "loaded", "ActiveState": "active",
+                "SubState": "listening", "Listen": "/run/docker.sock (Stream)"}
+    return service_state()
+
+
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -277,35 +309,40 @@ class JournalTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=driver.ROOT)
         self.directory = Path(self.temp.name)
+        profile = patch.object(driver, "check_native_retention")
+        profile.start()
+        self.addCleanup(profile.stop)
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_preflight_hold_reports_actual_journal_state_without_creating_run(self):
-        for existing in (False, True):
-            with self.subTest(existing=existing):
-                if existing:
-                    journal = driver.Journal(self.directory)
-                    journal.save({"schema": 1, "fixture": "revvault-native-service-custody",
-                                  "run": "a" * 32, "status": "HOLD",
-                                  "engine": FakeEngine().identity, "source": None, "image": None,
-                                  "containers": {}, "volumes": {}, "provider_admission": "held"})
-                    journal.close()
-                path = self.directory / "current.json"
-                before = path.read_bytes() if existing else None
-                output = io.StringIO()
-                with patch.object(driver, "state_directory", return_value=self.directory), \
-                     patch.object(driver, "Engine", side_effect=driver.Hold("docker_command_timeout")), \
-                     patch.object(driver, "Fixture") as fixture, patch("sys.stderr", output):
-                    self.assertEqual(driver.main(["run"]), 1)
-                    fixture.assert_not_called()
-                self.assertEqual(path.read_bytes() if path.exists() else None, before)
-                self.assertEqual({entry.name for entry in self.directory.iterdir()},
-                                 {"lock", "current.json"} if existing else {"lock"})
-                self.assertIn("preflight did not complete", output.getvalue())
-                self.assertIn("existing lifecycle journal unchanged" if existing
-                              else "no fixture resources requested", output.getvalue())
-                self.assertNotIn("retained lifecycle journal", output.getvalue())
+    def test_starting_retention_is_durable_before_first_engine_call(self):
+        output = io.StringIO()
+        def engine():
+            value = json.loads((self.directory / "current.json").read_bytes())
+            self.assertEqual(value["retention"]["phase"], "starting")
+            self.assertIsNone(value["engine"])
+            self.assertEqual(value["containers"], {})
+            raise driver.Hold("docker_startup_timeout")
+        with patch.object(driver, "state_directory", return_value=self.directory), \
+             patch.object(driver, "Engine", side_effect=engine), \
+             patch.object(driver, "Fixture") as fixture, patch("sys.stderr", output):
+            self.assertEqual(driver.main(["run"]), 1)
+            fixture.assert_not_called()
+        self.assertEqual({p.name for p in self.directory.iterdir()}, {"lock", "current.json"})
+        self.assertIn("retained pre-effect lifecycle journal", output.getvalue())
+
+    def test_existing_hold_is_not_replaced_when_engine_readiness_fails(self):
+        journal = driver.Journal(self.directory)
+        journal.save(empty_state())
+        before = journal.path.read_bytes()
+        journal.close()
+        with patch.object(driver, "state_directory", return_value=self.directory), \
+             patch.object(driver, "Engine", side_effect=driver.Hold("docker_startup_timeout")), \
+             patch.object(driver, "Fixture") as fixture, patch("sys.stderr", io.StringIO()):
+            self.assertEqual(driver.main(["run"]), 1)
+            fixture.assert_not_called()
+        self.assertEqual((self.directory / "current.json").read_bytes(), before)
 
     def test_initial_journal_replace_sync_failure_is_not_reported_as_unchanged(self):
         journal = driver.Journal(self.directory)
@@ -338,10 +375,10 @@ class JournalTests(unittest.TestCase):
     def test_fsynced_compare_and_swap_rejects_another_writer(self):
         journal = driver.Journal(self.directory)
         try:
-            journal.save({"first": True})
+            journal.save(empty_state(reason="first"))
             journal.path.write_bytes(b"changed\n")
             with self.assertRaisesRegex(driver.Hold, "compare_and_swap"):
-                journal.save({"second": True})
+                journal.save(empty_state(reason="second"))
             self.assertEqual(journal.path.read_bytes(), b"changed\n")
         finally:
             journal.close()
@@ -350,7 +387,7 @@ class JournalTests(unittest.TestCase):
         journal = driver.Journal(self.directory)
         try:
             with self.assertRaisesRegex(driver.Hold, "journal_too_large"):
-                journal.save({"oversized": "x" * (1024 * 1024)})
+                journal.save(empty_state(reason="x" * (1024 * 1024)))
             self.assertFalse(journal.path.exists())
         finally:
             journal.close()
@@ -390,13 +427,15 @@ class JournalTests(unittest.TestCase):
     def test_terminal_flag_without_original_retirement_is_rejected(self):
         journal = driver.Journal(self.directory)
         try:
-            journal.save({"schema": 1, "fixture": "revvault-native-service-custody", "run": "a" * 32,
+            value = {"schema": 1, "fixture": "revvault-native-service-custody", "run": "a" * 32,
                 "status": "RETIRED_FAILED", "engine": {"context": "default", "endpoint": "unix:///synthetic", "daemon": "one", "architecture": "x86_64"},
                 "source": "b" * 64, "image": "sha256:" + "c" * 64,
+                "source_manifest": synthetic_manifest(), "build": {"intent": True, "confirmed": True},
                 "provider_admission": "held", "containers": {}, "volumes": {
-                    "custody": {"name": driver.PREFIX + "-" + "a" * 32 + "-custody", "removed": False}}})
+                    "custody": {"name": driver.PREFIX + "-" + "a" * 32 + "-custody", "identity": None, "removed": False}}}
             with self.assertRaisesRegex(driver.Hold, "terminal_resources_remain"):
-                journal.load()
+                journal.save(value)
+            self.assertFalse(journal.path.exists())
         finally:
             journal.close()
 
@@ -412,11 +451,11 @@ class JournalTests(unittest.TestCase):
         try:
             with patch.object(os, "fsync", fail_directory):
                 with self.assertRaisesRegex(driver.Hold, "journal_durability_unconfirmed"):
-                    journal.save({"visible_but_not_durable": True})
+                    journal.save(empty_state(reason="visible_but_not_durable"))
             self.assertTrue(journal.failed)
             self.assertTrue(journal.path.exists())
             with self.assertRaisesRegex(driver.Hold, "journal_durability_unconfirmed"):
-                journal.save({"must_not_replace": True})
+                journal.save(empty_state(reason="must_not_replace"))
             engine = FakeEngine()
             fixture = driver.Fixture(journal, engine, {"engine": engine.identity})
             with self.assertRaisesRegex(driver.Hold, "journal_durability_unconfirmed"):
@@ -426,12 +465,398 @@ class JournalTests(unittest.TestCase):
             journal.close()
 
 
+    def test_fifo_lock_denies_without_blocking(self):
+        os.mkfifo(self.directory / "lock", 0o600)
+        with bounded_probe(), self.assertRaisesRegex(driver.Hold, "unsafe_lock"):
+            driver.Journal(self.directory)
+
+    def test_shared_shutdown_lock_blocks_new_driver(self):
+        path = self.directory / "lock"
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            driver.fcntl.flock(fd, driver.fcntl.LOCK_SH | driver.fcntl.LOCK_NB)
+            with self.assertRaisesRegex(driver.Hold, "fixture_already_owned"):
+                driver.Journal(self.directory)
+            self.assertFalse((self.directory / "current.json").exists())
+        finally:
+            os.close(fd)
+
+    def test_replaced_lock_cannot_publish_journal(self):
+        journal = driver.Journal(self.directory)
+        try:
+            (self.directory / "lock").rename(self.directory / "retained-lock")
+            fd = os.open(self.directory / "lock", os.O_RDWR | os.O_CREAT, 0o600)
+            os.close(fd)
+            with self.assertRaisesRegex(driver.Hold, "fixture_lock_replaced"):
+                journal.save(empty_state())
+            self.assertFalse(journal.path.exists())
+        finally:
+            journal.close()
+
+    def test_unbound_engine_cannot_carry_effects_or_claim_pass(self):
+        journal = driver.Journal(self.directory)
+        try:
+            journal.save(empty_state(engine=None))
+            before = journal.path.read_bytes()
+            for changes in ({"build": {"intent": True, "confirmed": False}},
+                            {"status": "PASS"}, {"source": "b" * 64},
+                            {"image": "sha256:" + "b" * 64}, {"source_manifest": {}},
+                            {"containers": {"original": {}}}, {"volumes": {"custody": {}}}):
+                with self.subTest(changes=changes), self.assertRaisesRegex(driver.Hold, "unbound_engine_has_effects"):
+                    journal.save(empty_state(engine=None, **changes))
+                self.assertEqual(journal.path.read_bytes(), before)
+        finally:
+            journal.close()
+
+    def test_projection_binds_full_payload_and_validated_terminal_state(self):
+        journal = driver.Journal(self.directory)
+        try:
+            for state, phase in ((empty_state(engine=None), "starting"),
+                                 (empty_state(), "held"),
+                                 (empty_state(status="RETIRED_FAILED"), "released")):
+                journal.save(state)
+                loaded = journal.load()
+                self.assertEqual(loaded["retention"]["phase"], phase)
+                payload = {k: v for k, v in loaded.items() if k != "retention"}
+                self.assertEqual(loaded["retention"]["payload_sha256"], driver.digest(driver.canonical(payload)))
+            changed = journal.load()
+            changed["reason"] = "tampered"
+            journal.original = driver.canonical(changed)
+            with self.assertRaisesRegex(driver.Hold, "invalid_retention_projection"):
+                journal.load()
+        finally:
+            journal.close()
+
+    def test_legacy_receipt_requires_full_validation_before_projection(self):
+        path = self.directory / "current.json"
+        path.write_bytes(driver.canonical(empty_state(schema=1)))
+        path.chmod(0o600)
+        journal = driver.Journal(self.directory)
+        try:
+            old = journal.load()
+            self.assertNotIn("retention", old)
+            self.assertEqual(old["schema"], 1)
+            journal.save(old)
+            self.assertEqual(journal.load()["schema"], 2)
+            self.assertEqual(journal.load()["retention"]["phase"], "held")
+        finally:
+            journal.close()
+
+    def test_reconcile_empty_startup_holds_never_runs_stages_or_requires_compatible_helper(self):
+        journal = driver.Journal(self.directory)
+        journal.save(empty_state(engine=None))
+        journal.close()
+        with patch.object(driver, "state_directory", return_value=self.directory), \
+             patch.object(driver, "Engine") as engine, \
+             patch.object(driver, "check_native_retention", side_effect=driver.Hold("old_helper")) as profile, \
+             patch("sys.stdout", io.StringIO()):
+            self.assertEqual(driver.main(["run"]), 2)
+        engine.assert_not_called(); profile.assert_not_called()
+        value = json.loads((self.directory / "current.json").read_bytes())
+        self.assertEqual(value["run"], "a" * 32)
+        self.assertIsNone(value["engine"])
+        self.assertEqual(value["retention"]["phase"], "released")
+        journal = driver.Journal(self.directory)
+        try:
+            self.assertEqual(journal.load()["status"], "RETIRED_FAILED")
+        finally:
+            journal.close()
+
+    def test_failed_starting_fsync_never_contacts_engine(self):
+        with patch.object(driver, "state_directory", return_value=self.directory), \
+             patch.object(driver.os, "fsync", side_effect=OSError("synthetic sync failure")), \
+             patch.object(driver, "Engine") as engine, patch("sys.stderr", io.StringIO()):
+            self.assertEqual(driver.main(["run"]), 1)
+            engine.assert_not_called()
+
+
+    def test_full_terminal_validator_rejects_malformed_release_evidence(self):
+        journal = driver.Journal(self.directory)
+        try:
+            state = empty_state(source="b" * 64, image="sha256:" + "c" * 64)
+            fixture = driver.Fixture(journal, FakeEngine(), state)
+            with patch("sys.stdout", io.StringIO()):
+                fixture.execute(self.directory)
+            good = copy.deepcopy(state)
+            self.assertEqual(journal.load()["retention"]["phase"], "released")
+            cases = []
+            for field, value in (("exit_code", False), ("logs", True), ("test_evidence", True),
+                                 ("terminal_observation", True), ("start_intent", False)):
+                bad = copy.deepcopy(good)
+                bad["containers"]["original"][field] = value
+                cases.append(bad)
+            for field, value in (("Running", True), ("Pid", False), ("ExitCode", False),
+                                 ("Status", "running"), ("OOMKilled", True)):
+                bad = copy.deepcopy(good)
+                bad["containers"]["original"]["terminal_observation"][field] = value
+                cases.append(bad)
+            for field, value in (("identity", None), ("removal_intent", False)):
+                bad = copy.deepcopy(good)
+                bad["volumes"]["custody"][field] = value
+                cases.append(bad)
+            bad = copy.deepcopy(good); bad["volumes"] = {}; cases.append(bad)
+            bad = copy.deepcopy(good); del bad["build"]; cases.append(bad)
+            bad = copy.deepcopy(good); bad["source_manifest"] = {}; cases.append(bad)
+            bad = copy.deepcopy(good); bad["source_manifest"]["../escape"] = {"sha256": "d" * 64, "size": 0, "mode": 0o644}; cases.append(bad)
+            bad = copy.deepcopy(good); bad["source_manifest"]["Cargo.toml"]["size"] = False; cases.append(bad)
+            bad = copy.deepcopy(good); bad["containers"]["original"]["test_evidence"]["passed"] = True; cases.append(bad)
+            before = journal.path.read_bytes()
+            for index, bad in enumerate(cases):
+                with self.subTest(case=index), self.assertRaises(driver.Hold):
+                    journal.save(bad)
+                self.assertEqual(journal.path.read_bytes(), before)
+        finally:
+            journal.close()
+
+    def test_visible_release_after_failed_sync_is_not_completion_acknowledgment(self):
+        journal = driver.Journal(self.directory)
+        real = os.fsync
+        def fail_parent(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("synthetic failed parent sync")
+            real(fd)
+        try:
+            journal.save(empty_state())
+            with patch.object(os, "fsync", fail_parent), self.assertRaisesRegex(driver.Hold, "durability_unconfirmed"):
+                journal.save(empty_state(status="RETIRED_FAILED"))
+            # No resources existed: visible release is safe for idle shutdown,
+            # but this owner cannot report a confirmed durable completion.
+            self.assertTrue(journal.failed)
+            self.assertEqual(json.loads(journal.path.read_bytes())["retention"]["phase"], "released")
+        finally:
+            journal.close()
+
+
+    def test_incompatible_idle_helper_cannot_create_starting_journal_or_call_engine(self):
+        with patch.object(driver, "state_directory", return_value=self.directory), \
+             patch.object(driver, "check_native_retention", side_effect=driver.Hold("native_retention_profile_unverified")), \
+             patch.object(driver, "Engine") as engine, patch("sys.stderr", io.StringIO()):
+            self.assertEqual(driver.main(["run"]), 1)
+            engine.assert_not_called()
+        self.assertFalse((self.directory / "current.json").exists())
+
+
+class RetentionProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=driver.ROOT)
+        self.root = Path(self.temp.name)
+        self.bin = self.root / ".local/bin"
+        self.bin.mkdir(parents=True)
+        self.helper_root = self.root / "immutable-helpers"
+        self.body = b"synthetic immutable helper source\n"
+        self.sha = driver.digest(self.body)
+        self.helper = self.helper_root / self.sha / "work-services.py"
+        self.helper.parent.mkdir(parents=True)
+        self.helper.write_bytes(self.body)
+        self.helper.chmod(0o444)
+        self.launcher = self.bin / "revealfleet-work-services"
+        self.launcher.write_text('#!/bin/sh\nexec /usr/bin/python3 -I ' + str(self.helper) + ' "$@"\n')
+        self.launcher.chmod(0o755)
+        account = type("Account", (), {"pw_dir": str(self.root)})()
+        self.patches = [patch.object(driver.pwd, "getpwuid", return_value=account),
+                        patch.object(driver, "HELPER_ROOT", self.helper_root)]
+        for item in self.patches:
+            item.start(); self.addCleanup(item.stop)
+        self.addCleanup(self.temp.cleanup)
+        self.response = driver.canonical({"profile": driver.RETENTION_PROFILE,
+                                          "journal_schema": 2, "helper_sha256": self.sha}).decode()
+
+    def test_fixed_immutable_profile_uses_existing_bounded_command_owner(self):
+        with patch.object(driver, "verify_retention_helper") as custody, \
+             patch.object(driver.Engine, "command", return_value=self.response) as command:
+            driver.check_native_retention()
+        custody.assert_called_once_with(self.helper, self.sha)
+        command.assert_called_once_with(["/usr/bin/python3", "-I", str(self.helper), "native-fixture-profile"], timeout=30)
+
+    def test_mutable_launcher_or_arbitrary_command_is_never_executed(self):
+        for body in ("#!/bin/sh\nexec arbitrary-helper\n", self.launcher.read_text().replace('"$@"', '"$@"; extra')):
+            self.launcher.write_text(body)
+            with patch.object(driver.Engine, "command") as command, \
+                 self.assertRaisesRegex(driver.Hold, "native_retention_launcher_unverified"):
+                driver.check_native_retention()
+            command.assert_not_called()
+
+    def test_old_unknown_or_mismatched_profile_denies(self):
+        for response in ('{}', self.response.replace(driver.RETENTION_PROFILE, "old"),
+                         self.response.replace(self.sha, "b" * 64),
+                         self.response.replace('"journal_schema":2', '"journal_schema":1'),
+                         self.response.replace('"journal_schema":2', '"journal_schema":2.0'),
+                         self.response.replace('"journal_schema":2', '"journal_schema":2,"journal_schema":2'),
+                         " " + self.response):
+            with patch.object(driver, "verify_retention_helper"), \
+                 patch.object(driver.Engine, "command", return_value=response), \
+                 self.assertRaisesRegex(driver.Hold, "native_retention_profile_unverified"):
+                driver.check_native_retention()
+
+    def test_replaced_launcher_after_profile_response_denies(self):
+        def response(*args, **kwargs):
+            old = self.launcher.read_bytes()
+            self.launcher.rename(self.bin / "retained-launcher")
+            self.launcher.write_bytes(old); self.launcher.chmod(0o755)
+            return self.response
+        with patch.object(driver, "verify_retention_helper"), \
+             patch.object(driver.Engine, "command", side_effect=response), \
+             self.assertRaisesRegex(driver.Hold, "native_retention_launcher_changed"):
+            driver.check_native_retention()
+
+    def test_replaced_launcher_parent_after_profile_denies(self):
+        def response(*args, **kwargs):
+            body = self.launcher.read_bytes()
+            self.bin.rename(self.root / ".local/retained-bin")
+            self.bin.mkdir()
+            self.launcher.write_bytes(body); self.launcher.chmod(0o755)
+            return self.response
+        with patch.object(driver, "verify_retention_helper"), \
+             patch.object(driver.Engine, "command", side_effect=response), \
+             self.assertRaisesRegex(driver.Hold, "native_retention_launcher_changed"):
+            driver.check_native_retention()
+
+    def test_helper_requires_root_custody_hash_and_readonly_regular_file(self):
+        # The unit fixture runs without root; synthesize ONLY the root ownership
+        # metadata. Actual modes, inode type/link count, bytes and path traversal
+        # remain real filesystem operations. Native intake proves real ownership.
+        original = os.fstat
+        def root_owned(fd):
+            fields = list(original(fd)); fields[4] = 0
+            return os.stat_result(fields)
+        with patch.object(driver.os, "fstat", root_owned):
+            driver.verify_retention_helper(self.helper, self.sha)
+            with self.assertRaisesRegex(driver.Hold, "native_retention_helper_changed"):
+                driver.verify_retention_helper(self.helper, "b" * 64)
+            self.helper.chmod(0o644)
+            with self.assertRaisesRegex(driver.Hold, "native_retention_helper_custody"):
+                driver.verify_retention_helper(self.helper, self.sha)
+        with self.assertRaisesRegex(driver.Hold, "native_retention_helper_custody"):
+            driver.verify_retention_helper(self.helper, self.sha)
+
+    def test_fifo_or_symlink_launcher_denies_without_execution(self):
+        self.launcher.unlink(); os.mkfifo(self.launcher, 0o755)
+        with bounded_probe(), patch.object(driver.Engine, "command") as command, self.assertRaises(driver.Hold):
+            driver.check_native_retention()
+        command.assert_not_called()
+        self.launcher.unlink(); self.launcher.symlink_to(self.helper)
+        with patch.object(driver.Engine, "command") as command, self.assertRaises(OSError):
+            driver.check_native_retention()
+        command.assert_not_called()
+
+
+class ReadinessTests(unittest.TestCase):
+    def setUp(self):
+        self.engine = driver.Engine.__new__(driver.Engine)
+        self.now = 0.0
+        clock = patch.object(driver.time, "monotonic", lambda: self.now)
+        sleep = patch.object(driver.time, "sleep", self.advance)
+        clock.start(); sleep.start()
+        self.addCleanup(clock.stop); self.addCleanup(sleep.stop)
+        self.info = {"ID": "one", "OSType": "linux", "OperatingSystem": "Linux", "Architecture": "x86_64"}
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def test_warm_engine_is_ready_without_wait(self):
+        with patch.object(self.engine, "service", return_value=service_state()), \
+             patch.object(self.engine, "call", return_value=json.dumps(self.info)) as call:
+            self.assertEqual(self.engine.ready(driver.STARTUP_BUDGET), self.info)
+        self.assertEqual(self.now, 0)
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(self.engine.service_identity, ("123", "a" * 32))
+
+    def test_cold_start_uses_one_budget_and_bounded_readiness_calls(self):
+        calls = []
+        def service(_deadline):
+            if not calls:
+                return service_state(ActiveState="inactive", SubState="dead", MainPID="0", InvocationID="")
+            if self.now < 73:
+                return service_state(ActiveState="activating", SubState="start", Job="1 /synthetic/job")
+            return service_state()
+        def call(args, **kwargs):
+            calls.append((args, kwargs))
+            if len(calls) == 1:
+                self.advance(kwargs["timeout"])
+                raise driver.Hold("docker_command_timeout")
+            return json.dumps(self.info)
+        with patch.object(self.engine, "service", service), patch.object(self.engine, "call", call):
+            self.assertEqual(self.engine.ready(driver.STARTUP_BUDGET), self.info)
+        self.assertEqual(self.now, 73)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(args == ["info", "--format", "{{json .}}"] and kw["timeout"] <= 30
+                            for args, kw in calls))
+
+    def test_pending_stop_must_finish_before_socket_activation(self):
+        observed = []
+        def service(_deadline):
+            if self.now < 5:
+                return service_state(ActiveState="deactivating", SubState="stop-sigterm", Job="2 /stop")
+            if not observed:
+                return service_state(ActiveState="inactive", SubState="dead", MainPID="0", InvocationID="")
+            return service_state()
+        def call(*args, **kwargs):
+            observed.append(self.now)
+            return json.dumps(self.info)
+        with patch.object(self.engine, "service", service), patch.object(self.engine, "call", call):
+            self.engine.ready(driver.STARTUP_BUDGET)
+        self.assertEqual(observed, [5])
+
+    def test_inactive_unit_with_prior_process_or_job_is_not_quiescent(self):
+        for changes in ({"MainPID": "123"}, {"ControlPID": "234"}, {"Job": "3 /stop"}):
+            self.now = 0
+            state = service_state(ActiveState="inactive", SubState="dead", MainPID="0")
+            state.update(changes)
+            with self.subTest(changes=changes), patch.object(self.engine, "service", return_value=state), \
+                 patch.object(self.engine, "call") as call, self.assertRaisesRegex(driver.Hold, "docker_startup_timeout"):
+                self.engine.ready(3)
+            call.assert_not_called()
+
+    def test_budget_exhaustion_does_not_renew_or_activate(self):
+        state = service_state(ActiveState="activating", SubState="start", Job="1 /start")
+        with patch.object(self.engine, "service", return_value=state), \
+             patch.object(self.engine, "call") as call, self.assertRaisesRegex(driver.Hold, "docker_startup_timeout"):
+            self.engine.ready(driver.STARTUP_BUDGET)
+        self.assertEqual(self.now, driver.STARTUP_BUDGET)
+        call.assert_not_called()
+
+    def test_lost_activation_cannot_trigger_second_cold_start(self):
+        state = service_state(ActiveState="inactive", SubState="dead", MainPID="0")
+        with patch.object(self.engine, "service", return_value=state), \
+             patch.object(self.engine, "call", side_effect=driver.Hold("docker_command_timeout")) as call, \
+             self.assertRaisesRegex(driver.Hold, "docker_startup_interrupted"):
+            self.engine.ready(600)
+        self.assertEqual(call.call_count, 1)
+
+    def test_restart_during_warm_info_denies(self):
+        states = [service_state(), service_state(InvocationID="b" * 32)]
+        with patch.object(self.engine, "service", side_effect=states), \
+             patch.object(self.engine, "call", return_value=json.dumps(self.info)), \
+             self.assertRaisesRegex(driver.Hold, "docker_service_restarted"):
+            self.engine.ready(600)
+
+    def test_timeout_then_new_warm_invocation_is_not_adopted(self):
+        states = [service_state(), service_state(InvocationID="b" * 32)]
+        with patch.object(self.engine, "service", side_effect=states), \
+             patch.object(self.engine, "call", side_effect=driver.Hold("docker_command_timeout")) as call, \
+             self.assertRaisesRegex(driver.Hold, "docker_service_restarted"):
+            self.engine.ready(600)
+        self.assertEqual(call.call_count, 1)
+
+    def test_failed_or_unreadable_systemd_state_denies(self):
+        with patch.object(self.engine, "service", return_value=service_state(ActiveState="failed")), \
+             patch.object(self.engine, "call") as call, self.assertRaisesRegex(driver.Hold, "docker_service_failed"):
+            self.engine.ready(600)
+        call.assert_not_called()
+        with patch.object(self.engine, "command", return_value="Id=docker.service\nId=duplicate\n"), \
+             self.assertRaisesRegex(driver.Hold, "systemd_state_unverified"):
+            self.engine.service(600)
+
+
 class CommandTests(unittest.TestCase):
     def setUp(self):
         # Exercise the bounded process primitive with harmless Python children,
         # without constructing Engine or inspecting any Docker/account state.
         self.engine = driver.Engine.__new__(driver.Engine)
         self.engine.binary = sys.executable
+        unit = patch.object(driver.Engine, "unit", fake_unit)
+        unit.start()
+        self.addCleanup(unit.stop)
 
     def test_client_timeout_is_hold(self):
         with self.assertRaisesRegex(driver.Hold, "docker_command_timeout"):
@@ -473,12 +898,12 @@ class CommandTests(unittest.TestCase):
             if args == ["context", "show"]:
                 return "selected\n"
             if args == ["context", "inspect", "selected"]:
-                return json.dumps([{"Endpoints": {"docker": {"Host": "unix:///configured/socket"}}}])
+                return json.dumps([{"Endpoints": {"docker": {"Host": "unix:///run/docker.sock"}}}])
             return json.dumps({"ID": "one", "OSType": "linux", "OperatingSystem": "Linux", "Architecture": "x86_64"})
 
         with patch.object(driver.Engine, "call", reply), patch.object(driver.shutil, "which", return_value="docker"), patch.dict(os.environ, {}, clear=True):
             engine = driver.Engine()
-            self.assertEqual(engine.prefix, ["--host", "unix:///configured/socket"])
+            self.assertEqual(engine.prefix, ["--host", "unix:///run/docker.sock"])
             self.assertEqual(engine.identity["context"], "selected")
 
     def test_remote_configured_endpoint_is_denied(self):
@@ -496,7 +921,7 @@ class CommandTests(unittest.TestCase):
             if args == ["context", "show"]:
                 return "selected\n"
             if args == ["context", "inspect", "selected"]:
-                return json.dumps([{"Endpoints": {"docker": {"Host": "unix:///configured/socket"}}}])
+                return json.dumps([{"Endpoints": {"docker": {"Host": "unix:///run/docker.sock"}}}])
             return json.dumps({"ID": "one", "OSType": "linux", "OperatingSystem": "Linux", "Architecture": "aarch64"})
 
         with patch.object(driver.Engine, "call", reply), patch.object(driver.shutil, "which", return_value="docker"), patch.dict(os.environ, {}, clear=True):

@@ -49,6 +49,11 @@ MAX_BYTES = 64 * 1024 * 1024
 SOURCE_NODES = 4096
 SOURCE_DEPTH = 32
 TERMINAL = {"PASS", "RETIRED_FAILED"}
+# One operator wait/cost budget for socket-activated cold startup, not an SLO
+# or a renewed per-request timeout. Effect deadlines remain independent.
+STARTUP_BUDGET = 600
+RETENTION_PROFILE = "revealfleet-native-custody-retention/v1"
+HELPER_ROOT = Path("/usr/local/lib/revkit/work-service-helpers")
 NATIVE_TEST = "native_service_provisioning_and_kernel_denial"
 STAGE_MARKERS = {
     "original": ("native independent encrypted checkpoint PASS;", "native persistent custody prepare PASS;"),
@@ -72,6 +77,17 @@ def canonical(value):
 
 def digest(body):
     return hashlib.sha256(body).hexdigest()
+
+
+def source_path_allowed(path):
+    if not isinstance(path, str) or not 0 < len(path) <= 4096:
+        return False
+    parts = path.split("/")
+    return (len(parts) <= SOURCE_DEPTH + 1
+            and (path in {"Cargo.toml", "Cargo.lock"} or (len(parts) > 1 and parts[0] == "crates"))
+            and all(part and part not in {".", "..", "target", ".git", "node_modules", "__pycache__"}
+                    and not part.startswith(".env") and not part.endswith(".pyc")
+                    and Path(part).suffix not in {".age", ".pem", ".key"} for part in parts))
 
 
 def private_directory(path, *, create=False):
@@ -103,22 +119,92 @@ def state_directory():
     return result
 
 
+def check_native_retention():
+    """Require the installed immutable idle owner before any new startup.
+
+    This is a local cooperative lifecycle contract, not root/runtime admission.
+    The native Journal lock excludes supported helper CAS throughout this run.
+    No PATH lookup, arbitrary helper, mutable script or old-helper fallback.
+    """
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    directory = source_directory(home / ".local/bin")
+    try:
+        fd = os.open("revealfleet-work-services", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            need(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+                 and before.st_nlink == 1 and stat.S_IMODE(before.st_mode) == 0o755
+                 and before.st_size <= 1024, "native_retention_launcher_unverified")
+            body = stream.read(1025)
+            after = os.fstat(stream.fileno())
+            need((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) ==
+                 (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+                 "native_retention_launcher_changed")
+        pattern = (rb'#!/bin/sh\nexec /usr/bin/python3 -I ' + re.escape(os.fsencode(HELPER_ROOT)) +
+                   rb'/([a-f0-9]{64})/work-services.py "\$@"\n')
+        match = re.fullmatch(pattern, body)
+        need(match is not None, "native_retention_launcher_unverified")
+        expected = match[1].decode()
+        helper = HELPER_ROOT / expected / "work-services.py"
+        verify_retention_helper(helper, expected)
+        response = Engine.__new__(Engine).command(
+            ["/usr/bin/python3", "-I", str(helper), "native-fixture-profile"], timeout=30)
+        need(response.encode() == canonical({"profile": RETENTION_PROFILE, "journal_schema": 2,
+                                             "helper_sha256": expected}), "native_retention_profile_unverified")
+        current_directory = source_directory(home / ".local/bin")
+        try:
+            held_parent, named_parent = os.fstat(directory), os.fstat(current_directory)
+            need((held_parent.st_dev, held_parent.st_ino) == (named_parent.st_dev, named_parent.st_ino),
+                 "native_retention_launcher_changed")
+        finally:
+            os.close(current_directory)
+        named = os.stat("revealfleet-work-services", dir_fd=directory, follow_symlinks=False)
+        need((named.st_dev, named.st_ino, named.st_mode, named.st_uid, named.st_nlink,
+              named.st_size, named.st_mtime_ns, named.st_ctime_ns) ==
+             (before.st_dev, before.st_ino, before.st_mode, before.st_uid, before.st_nlink,
+              before.st_size, before.st_mtime_ns, before.st_ctime_ns), "native_retention_launcher_changed")
+    finally:
+        os.close(directory)
+
+
+def verify_retention_helper(path, expected):
+    directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in path.parent.parts[1:]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                            dir_fd=directory)
+            os.close(directory)
+            directory = child
+            info = os.fstat(directory)
+            need(info.st_uid == 0 and not info.st_mode & 0o022, "native_retention_helper_custody")
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                 and stat.S_IMODE(info.st_mode) == 0o444 and 0 < info.st_size <= 128 * 1024,
+                 "native_retention_helper_custody")
+            need(digest(stream.read(128 * 1024 + 1)) == expected, "native_retention_helper_changed")
+    finally:
+        os.close(directory)
+
+
 class Journal:
     def __init__(self, directory):
         self.directory = directory
         private_directory(directory)
         self.path = directory / "current.json"
         self.failed = False
-        self.lock = os.open(directory / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        info = os.fstat(self.lock)
-        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-             and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600, "unsafe_lock")
+        self.lock = os.open(directory / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
         try:
-            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(self.lock)
-            raise Hold("fixture_already_owned") from None
-        try:
+            info = os.fstat(self.lock)
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                 and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600, "unsafe_lock")
+            try:
+                fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Hold("fixture_already_owned") from None
+            self.check_lock()
             self.original = self.read()
         except BaseException:
             os.close(self.lock)
@@ -126,6 +212,15 @@ class Journal:
 
     def close(self):
         os.close(self.lock)
+
+    def check_lock(self):
+        private_directory(self.directory)
+        held = os.fstat(self.lock)
+        named = (self.directory / "lock").lstat()
+        need(stat.S_ISREG(named.st_mode) and named.st_uid == os.getuid()
+             and named.st_nlink == 1 and stat.S_IMODE(named.st_mode) == 0o600
+             and (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino),
+             "fixture_lock_replaced")
 
     def read(self):
         private_directory(self.directory)
@@ -144,8 +239,18 @@ class Journal:
 
     def save(self, value):
         need(not self.failed, "journal_durability_unconfirmed")
+        self.check_lock()
         need(self.read() == self.original, "journal_compare_and_swap_failed")
-        body = canonical(value)
+        # Only this owner's full validator may publish a release assertion.
+        payload = {k: v for k, v in value.items() if k != "retention"}
+        payload["schema"] = 2
+        need(len(canonical(payload)) <= 1024 * 1024, "journal_too_large")
+        self.validate(payload)
+        phase = ("released" if payload["status"] in TERMINAL else
+                 "starting" if payload["engine"] is None else "held")
+        published = dict(payload, retention={"schema": 1, "phase": phase,
+                                            "payload_sha256": digest(canonical(payload))})
+        body = canonical(published)
         need(len(body) <= 1024 * 1024, "journal_too_large")
         name = self.directory / (".journal-" + secrets.token_hex(16))
         fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -171,64 +276,162 @@ class Journal:
         if self.original is None:
             return None
         value = json.loads(self.original)
-        need(canonical(value) == self.original and value.get("schema") == 1
+        need(canonical(value) == self.original, "invalid_journal")
+        self.validate(value)
+        if value["schema"] == 2:
+            projection = value.get("retention")
+            payload = {k: v for k, v in value.items() if k != "retention"}
+            phase = ("released" if value["status"] in TERMINAL else
+                     "starting" if value["engine"] is None else "held")
+            need(projection == {"schema": 1, "phase": phase,
+                                "payload_sha256": digest(canonical(payload))},
+                 "invalid_retention_projection")
+            need(type(projection["schema"]) is int, "invalid_retention_projection")
+        return value
+
+    @staticmethod
+    def validate(value):
+        required = {"schema", "fixture", "run", "status", "engine", "source", "image",
+                    "containers", "volumes", "provider_admission"}
+        need(isinstance(value, dict) and required <= set(value), "invalid_journal")
+        need(type(value.get("schema")) is int and value["schema"] in {1, 2}
              and value.get("fixture") == "revvault-native-service-custody"
              and re.fullmatch("[a-f0-9]{32}", value.get("run", "")), "invalid_journal")
         need(set(value) <= {"schema", "fixture", "run", "status", "engine", "source", "image",
-                            "containers", "volumes", "provider_admission", "reason", "build", "source_manifest"}
+                            "containers", "volumes", "provider_admission", "reason", "build", "source_manifest", "retention"}
              and value["status"] in TERMINAL | {"HOLD"}
              and value["provider_admission"] == "held", "invalid_journal_scope")
-        need(set(value["engine"]) == {"context", "endpoint", "daemon", "architecture"}
+        if value["engine"] is None:
+            need(value["schema"] == 2 and value["status"] in {"HOLD", "RETIRED_FAILED"}
+                 and value["source"] is None and value["image"] is None
+                 and value["containers"] == {} and value["volumes"] == {}
+                 and "build" not in value and "source_manifest" not in value,
+                 "unbound_engine_has_effects")
+            return
+        need(isinstance(value["engine"], dict)
+             and set(value["engine"]) == {"context", "endpoint", "daemon", "architecture"}
              and all(isinstance(v, str) and 0 < len(v) <= 4096 for v in value["engine"].values()),
              "invalid_engine_binding")
         need(value["source"] is None or re.fullmatch("[a-f0-9]{64}", value["source"]), "invalid_source_binding")
         need(value["image"] is None or re.fullmatch("sha256:[a-f0-9]{64}", value["image"]), "invalid_image_binding")
+        if value["source"] is not None:
+            manifest = value.get("source_manifest")
+            need(isinstance(manifest, dict) and 3 <= len(manifest) <= SOURCE_NODES
+                 and {"Cargo.toml", "Cargo.lock", DOCKERFILE} <= set(manifest), "invalid_source_manifest")
+            total = 0
+            for path, row in manifest.items():
+                need(source_path_allowed(path)
+                     and isinstance(row, dict) and set(row) == {"sha256", "size", "mode"}
+                     and isinstance(row["sha256"], str) and re.fullmatch("[a-f0-9]{64}", row["sha256"])
+                     and type(row["size"]) is int and 0 <= row["size"] <= MAX_BYTES
+                     and type(row["mode"]) is int and row["mode"] in {0o644, 0o755},
+                     "invalid_source_manifest")
+                total += row["size"]
+            need(total <= MAX_BYTES, "invalid_source_manifest")
+        else:
+            need("source_manifest" not in value, "invalid_source_manifest")
         if "build" in value:
             need(set(value["build"]) == {"intent", "confirmed"}
                  and value["build"]["intent"] is True and type(value["build"]["confirmed"]) is bool,
                  "invalid_build_record")
-        need(set(value["volumes"]) <= set(ROLES) and set(value["containers"]) <= set(STAGES),
+        need(value["image"] is None or value.get("build") == {"intent": True, "confirmed": True},
+             "image_without_confirmed_build")
+        need(isinstance(value["volumes"], dict) and isinstance(value["containers"], dict)
+             and set(value["volumes"]) <= set(ROLES) and set(value["containers"]) <= set(STAGES),
              "invalid_fixture_objects")
         for role, row in value["volumes"].items():
-            need(row["name"] == PREFIX + "-" + value["run"] + "-" + role
+            need(isinstance(row, dict) and {"name", "identity", "removed"} <= set(row)
+                 and set(row) <= {"name", "identity", "removed", "removal_intent"}
+                 and row["name"] == PREFIX + "-" + value["run"] + "-" + role
                  and type(row["removed"]) is bool, "invalid_volume_record")
+            identity = row["identity"]
+            if identity is not None:
+                need(isinstance(identity, dict)
+                     and set(identity) == {"Name", "CreatedAt", "Mountpoint", "Driver", "Labels", "Options"}
+                     and identity["Name"] == row["name"] and identity["Driver"] == "local"
+                     and identity["Options"] in (None, {})
+                     and all(isinstance(identity[k], str) and identity[k] for k in ("CreatedAt", "Mountpoint"))
+                     and identity["Labels"] == {LABEL: value["run"], LABEL + ".role": role,
+                                                LABEL + ".source": value["source"]},
+                     "invalid_volume_identity")
+            need(not row["removed"] or (identity is not None and row.get("removal_intent") is True),
+                 "volume_removal_evidence_missing")
         for stage, row in value["containers"].items():
-            need(value["image"] and value["source"]
+            need(isinstance(row, dict) and {"name", "id", "retired"} <= set(row)
+                 and set(row) <= {"name", "id", "retired", "start_intent", "exit_code", "logs",
+                                  "test_evidence", "terminal_observation", "removal_intent"}
+                 and value["image"] and value["source"]
                  and row["name"] == PREFIX + "-" + value["run"] + "-" + stage
                  and (row["id"] is None or re.fullmatch("[a-f0-9]{64}", row["id"]))
                  and type(row["retired"]) is bool, "invalid_container_record")
             need(not row["retired"] or (row["id"] and row.get("removal_intent") is True
                                        and row.get("terminal_observation")), "retirement_evidence_missing")
+            if row["retired"]:
+                terminal = row["terminal_observation"]
+                need(isinstance(terminal, dict)
+                     and all(terminal.get(k) is False for k in ("Running", "Paused", "Restarting", "Dead"))
+                     and type(terminal.get("Pid")) is int and terminal["Pid"] == 0
+                     and terminal.get("Status") in {"created", "exited"}
+                     and type(terminal.get("ExitCode")) is int and 0 <= terminal["ExitCode"] <= 255,
+                     "invalid_terminal_observation")
+            if "exit_code" in row:
+                need(type(row["exit_code"]) is int and 0 <= row["exit_code"] <= 255,
+                     "invalid_original_exit")
+            if "logs" in row:
+                need(isinstance(row["logs"], dict)
+                     and set(row["logs"]) == {stage + ".stdout", stage + ".stderr"}
+                     and all(isinstance(h, str) and re.fullmatch("[a-f0-9]{64}", h)
+                             for h in row["logs"].values()), "invalid_log_evidence")
+            if "test_evidence" in row:
+                evidence = row["test_evidence"]
+                need(isinstance(evidence, dict)
+                     and evidence == {"test": NATIVE_TEST, "passed": 1, "failed": 0, "ignored": 0,
+                                      "stage": stage, "markers": list(STAGE_MARKERS[stage])}
+                     and all(type(evidence[k]) is int for k in ("passed", "failed", "ignored")),
+                     "invalid_native_test_evidence")
         if value["status"] in TERMINAL:
             need(all(row["retired"] for row in value["containers"].values())
                  and all(row["removed"] for row in value["volumes"].values()), "terminal_resources_remain")
             need(not value.get("build") or value["build"]["confirmed"], "daemon_build_outcome_unknown")
         if value["status"] == "PASS":
-            need(set(value["containers"]) == set(STAGES)
-                 and all(row.get("exit_code") == 0 and row.get("logs") and row.get("test_evidence")
+            need(value.get("build") == {"intent": True, "confirmed": True}
+                 and set(value["containers"]) == set(STAGES)
+                 and set(value["volumes"]) == set(ROLES)
+                 and all(type(row.get("exit_code")) is int and row["exit_code"] == 0
+                         and row.get("start_intent") is True and row.get("logs") and row.get("test_evidence")
+                         and row["terminal_observation"]["ExitCode"] == 0
+                         and row["terminal_observation"].get("OOMKilled") is False
                          for row in value["containers"].values()), "native_execution_evidence_missing")
-        return value
 
 
 class Engine:
     def __init__(self):
+        deadline = time.monotonic() + STARTUP_BUDGET
         self.binary = shutil.which("docker")
         need(self.binary is not None, "docker_cli_missing")
         # Supported Docker configuration is the selected CLI context. Ad hoc
         # host/TLS environment overrides cannot silently replace that context.
         need(not any(os.environ.get(k) for k in ("DOCKER_HOST", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "DOCKER_DEFAULT_PLATFORM", "BUILDX_BUILDER", "BUILDKIT_HOST", "DOCKER_BUILDKIT")),
              "docker_context_required")
-        self.context = self.call(["context", "show"]).strip()
+        self.context = self.call(["context", "show"], timeout=self.remaining(deadline)).strip()
         need(re.fullmatch("[A-Za-z0-9_.-]{1,128}", self.context), "invalid_docker_context")
-        context = json.loads(self.call(["context", "inspect", self.context]))
+        context = json.loads(self.call(["context", "inspect", self.context], timeout=self.remaining(deadline)))
         need(len(context) == 1, "ambiguous_docker_context")
         endpoint = context[0]["Endpoints"]["docker"]["Host"]
         need(endpoint.startswith("unix:///") and "\n" not in endpoint,
              "local_docker_engine_required")
+        # This lifecycle belongs to the maintained systemd Docker Engine. Other
+        # local daemons cannot inherit its readiness or shutdown exclusion.
+        need(endpoint in {"unix:///run/docker.sock", "unix:///var/run/docker.sock"},
+             "managed_docker_socket_required")
         # Pin the endpoint resolved from supported configuration. Re-reading a
         # mutable context for each mutation could silently select another daemon.
         self.prefix = ["--host", endpoint]
-        info = json.loads(self.call(["info", "--format", "{{json .}}"], selected=True))
+        socket = self.unit("docker.socket", ("Listen",), deadline)
+        need(socket == {"Id": "docker.socket", "LoadState": "loaded",
+                        "ActiveState": "active", "SubState": "listening",
+                        "Listen": "/run/docker.sock (Stream)"}, "managed_docker_socket_unready")
+        info = self.ready(deadline)
         need(info["OSType"] == "linux" and "desktop" not in info["OperatingSystem"].lower()
              and info["Architecture"] in {"x86_64", "amd64"}
              and isinstance(info["ID"], str) and 0 < len(info["ID"]) <= 256,
@@ -236,20 +439,106 @@ class Engine:
         self.identity = {"context": self.context, "endpoint": endpoint, "daemon": info["ID"],
                          "architecture": info["Architecture"]}
 
+    @staticmethod
+    def remaining(deadline):
+        remaining = deadline - time.monotonic()
+        need(remaining > 0, "docker_startup_timeout")
+        return min(30, remaining)
+
+    def unit(self, name, extra, deadline):
+        fields = ("Id", "LoadState", "ActiveState", "SubState", *extra)
+        args = ["/usr/bin/systemctl", "show", name]
+        for field in fields:
+            args += ["-p", field]
+        raw = self.command(args, timeout=self.remaining(deadline))
+        values = {}
+        for line in raw.splitlines():
+            key, separator, value = line.partition("=")
+            need(separator and key in fields and key not in values, "systemd_state_unverified")
+            values[key] = value
+        need(set(values) == set(fields) and values["Id"] == name
+             and values["LoadState"] == "loaded", "systemd_state_unverified")
+        return values
+
+    def service(self, deadline):
+        value = self.unit("docker.service", ("MainPID", "ControlPID", "Job", "InvocationID", "Result"), deadline)
+        need(re.fullmatch(r"[0-9]+", value["MainPID"])
+             and re.fullmatch(r"[0-9]+", value["ControlPID"]), "systemd_state_unverified")
+        return value
+
+    @staticmethod
+    def running(value):
+        return (value["ActiveState"] == "active" and value["SubState"] == "running"
+                and int(value["MainPID"]) > 0 and value["ControlPID"] == "0"
+                and not value["Job"] and value["Result"] == "success"
+                and re.fullmatch("[a-f0-9]{32}", value["InvocationID"]))
+
+    def ready(self, deadline):
+        # A released flock does not cancel a systemd stop job. Observe a
+        # positively quiescent unit before one cold activation; never cancel a
+        # job, restart the daemon, or activate again after an uncertain attempt.
+        activated = False
+        observed_invocation = None
+        while True:
+            before = self.service(deadline)
+            if before["ActiveState"] == "failed":
+                raise Hold("docker_service_failed")
+            cold = (before["ActiveState"] == "inactive" and before["SubState"] == "dead"
+                    and before["MainPID"] == before["ControlPID"] == "0"
+                    and not before["Job"] and before["Result"] == "success")
+            warm = self.running(before)
+            if warm or (activated and before["ActiveState"] == "activating"):
+                invocation = before["InvocationID"]
+                need(re.fullmatch("[a-f0-9]{32}", invocation), "systemd_state_unverified")
+                need(observed_invocation is None or observed_invocation == invocation,
+                     "docker_service_restarted")
+                observed_invocation = invocation
+            need(not (activated and before["ActiveState"] == "deactivating"),
+                 "docker_startup_interrupted")
+            if cold or warm:
+                need(not (cold and activated), "docker_startup_interrupted")
+                activated = True
+                try:
+                    info = json.loads(self.call(["info", "--format", "{{json .}}"],
+                                                selected=True, timeout=self.remaining(deadline)))
+                except Hold as error:
+                    # Only a bounded read can be retried within this same
+                    # startup phase. Invalid data and lifecycle uncertainty deny.
+                    if str(error) != "docker_command_timeout":
+                        raise
+                else:
+                    after = self.service(deadline)
+                    if self.running(after):
+                        need(observed_invocation is None or observed_invocation == after["InvocationID"],
+                             "docker_service_restarted")
+                        need(not warm or (before["MainPID"], before["InvocationID"]) ==
+                             (after["MainPID"], after["InvocationID"]), "docker_service_restarted")
+                        self.service_identity = (after["MainPID"], after["InvocationID"])
+                        self.remaining(deadline)
+                        return info
+            else:
+                need(before["ActiveState"] in {"activating", "deactivating", "active", "inactive"},
+                     "systemd_state_unverified")
+            time.sleep(min(1, self.remaining(deadline)))
+
     def call(self, args, *, timeout=30, selected=False, input_file=None, logs=None):
         command = [self.binary, *(getattr(self, "prefix", []) if selected else []), *args]
+        return self.command(command, timeout=timeout, input_file=input_file, logs=logs)
+
+    def command(self, command, *, timeout=30, input_file=None, logs=None):
         outputs = []
         process = None
+        deadline = time.monotonic() + timeout
         try:
             enable_subreaper()
             if logs:
                 for path in logs:
                     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
                     outputs.append(os.fdopen(fd, "wb"))
+            need(time.monotonic() < deadline, "docker_command_timeout")
             process = subprocess.Popen(command, stdin=input_file or subprocess.DEVNULL,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                        start_new_session=True)
-            deadline = time.monotonic() + timeout
             captured = bytearray()
             received = 0
             with selectors.DefaultSelector() as selector:
@@ -300,11 +589,17 @@ class Engine:
         return self.call(args, selected=True, **kwargs)
 
     def current(self, expected):
+        service = self.service(time.monotonic() + 30)
+        need(self.running(service) and (service["MainPID"], service["InvocationID"]) == self.service_identity,
+             "docker_service_restarted")
         context = json.loads(self.call(["context", "inspect", self.context]))
         info = json.loads(self.run(["info", "--format", "{{json .}}"] ))
         actual = {"context": self.context, "endpoint": context[0]["Endpoints"]["docker"]["Host"],
                   "daemon": info["ID"], "architecture": info["Architecture"]}
         need(actual == expected, "docker_identity_changed")
+        after = self.service(time.monotonic() + 30)
+        need(self.running(after) and (after["MainPID"], after["InvocationID"]) == self.service_identity,
+             "docker_service_restarted")
 
     def inspect(self, kind, identifier):
         rows = json.loads(self.run([kind, "inspect", identifier]))
@@ -392,6 +687,7 @@ def source_manifest(root, consume=None):
 
     def file(parent, name, relative):
         nonlocal total
+        need(source_path_allowed(relative), "unexpected_source_input")
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with os.fdopen(fd, "rb") as stream:
             before = os.fstat(stream.fileno())
@@ -420,11 +716,9 @@ def source_manifest(root, consume=None):
         for name in sorted(names):  # The list is already bounded above.
             if name == "__pycache__" or name.endswith(".pyc"):
                 continue
-            need(name not in {"target", ".git", "node_modules"}
-                 and not name.startswith(".env")
-                 and Path(name).suffix not in {".age", ".pem", ".key"}, "unexpected_source_input")
             relative = prefix + "/" + name
             need(len(relative) <= 4096, "source_path_limit")
+            need(source_path_allowed(relative), "unexpected_source_input")
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             need(not stat.S_ISLNK(info.st_mode), "source_symlink_denied")
             if stat.S_ISDIR(info.st_mode):
@@ -505,6 +799,8 @@ class Fixture:
 
     def check_engine(self):
         need(not getattr(self.journal, "failed", False), "journal_durability_unconfirmed")
+        if isinstance(self.journal, Journal):
+            self.journal.check_lock()
         self.engine.current(self.state["engine"])
 
     def labels(self, role):
@@ -676,20 +972,33 @@ def main(argv=None):
     need(args in ([], ["run"], ["reconcile"]), "expected_run_or_reconcile")
     journal = Journal(state_directory())
     fixture = None
+    startup_recorded = False
     try:
         state = journal.load()
-        engine = Engine()
+        if args == ["reconcile"] and (not state or state["status"] in TERMINAL):
+            if state:
+                journal.save(state)  # Fully validate old receipts before projecting release.
+            print("No unresolved fixture journal.")
+            return 0
         if state and state["status"] not in TERMINAL:
+            if state["engine"] is None:
+                # Full schema validation proves there was no source/build or
+                # fixture-object intent. Retire that empty startup record even
+                # if Docker or the installed helper is currently unavailable.
+                # Never bind it to a replacement daemon or resume its stages.
+                state["status"] = "RETIRED_FAILED"
+                journal.save(state)
+                print("Empty pre-effect startup retired; this reconciliation invoked no engine or fixture stages.")
+                return 2
+            check_native_retention()
+            engine = Engine()
             fixture = Fixture(journal, engine, state)
             fixture.reconcile()
             print("Original fixture retired; no test stages were resumed. Run again for a new validation.")
             return 2
-        if args == ["reconcile"]:
-            print("No unresolved fixture journal.")
-            return 0
+        check_native_retention()
         run = secrets.token_hex(16)
         directory = journal.directory / run
-        directory.mkdir(mode=0o700)
         if state:
             archive = journal.directory / (state["run"] + ".json")
             if archive.exists():
@@ -701,10 +1010,17 @@ def main(argv=None):
                     stream.write(journal.original)
                     stream.flush()
                     os.fsync(stream.fileno())
-        state = {"schema": 1, "fixture": "revvault-native-service-custody", "run": run,
-                 "status": "HOLD", "engine": engine.identity, "source": None, "image": None,
+        state = {"schema": 2, "fixture": "revvault-native-service-custody", "run": run,
+                 "status": "HOLD", "engine": None, "source": None, "image": None,
                  "containers": {}, "volumes": {}, "provider_admission": "held"}
+        # The maintained idle owner sees durable retention before any command
+        # can activate the socket. No build/source/volume/container effects yet.
         journal.save(state)
+        startup_recorded = True
+        engine = Engine()
+        state["engine"] = engine.identity
+        journal.save(state)
+        directory.mkdir(mode=0o700)
         fixture = Fixture(journal, engine, state)
         snapshot = directory / "source.tar"
         state["source"], state["source_manifest"] = source_snapshot(ROOT, snapshot)
@@ -748,6 +1064,8 @@ def main(argv=None):
             detail = "journal durability unconfirmed; no cleanup attempted."
         elif fixture:
             detail = "native fixture did not complete; retained lifecycle journal."
+        elif startup_recorded:
+            detail = "startup did not complete; retained pre-effect lifecycle journal; no fixture resources requested."
         elif journal.original is not None:
             detail = "preflight did not complete; existing lifecycle journal unchanged."
         else:

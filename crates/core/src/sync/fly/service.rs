@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+mod bootstrap;
+
 const MACHINES_API: &str = "https://api.machines.dev/v1";
 const MAX_RESPONSE: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -97,6 +99,9 @@ pub struct FlyServiceTargetEvidence {
     pub expected_service_uid: u32,
     pub expected_source_contract_sha256: String,
     pub provider_configuration_matches: bool,
+    /// Closed inert-config observation only, never image/runtime acceptance.
+    pub bootstrap_configuration_matches: bool,
+    pub bootstrap_configuration_profile: &'static str,
     // Private fields cannot be constructed by a caller as an admission grant.
     receiver_identity: &'static str,
     receiver_sources: &'static str,
@@ -220,6 +225,8 @@ impl FlyClient {
                 expected_service_uid: target.service_uid,
                 expected_source_contract_sha256: target.source_contract_sha256.clone(),
                 provider_configuration_matches: true,
+                bootstrap_configuration_matches: bootstrap::matches(&bytes[..size]),
+                bootstrap_configuration_profile: bootstrap::PROFILE,
                 receiver_identity: "unverified",
                 receiver_sources: "unverified",
                 execution_fencing: "unverified",

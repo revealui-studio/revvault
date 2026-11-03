@@ -729,7 +729,9 @@ mod tests {
 
     #[tokio::test]
     async fn read_retry_backoff_has_one_operation_deadline() {
-        let mut server = mockito::Server::new_async().await;
+        // Deadline evidence must not depend on a pooled server finishing a
+        // previous test's blocking streaming callback before accepting us.
+        let mut server = mockito::Server::new_with_opts_async(mockito::ServerOpts::default()).await;
         let request = server
             .mock("POST", "/")
             .with_status(429)

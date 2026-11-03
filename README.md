@@ -131,6 +131,14 @@ stage markers. The original stage's nested child-test summary is not an outer
 completion. Exit zero, empty output or skipped tests cannot establish success.
 The fixed build uses the Docker Engine's built-in default builder; alternate
 builder/backend environment selection is rejected.
+The configured endpoint must be the systemd-managed local Docker socket
+(`/run/docker.sock` or `/var/run/docker.sock`). Startup has one finite ten-minute
+operator wait budget; each readiness observation remains bounded by thirty
+seconds. This is a waiting/cost limit, not a cold-start guarantee. The owner
+observes pending systemd jobs, prior daemon/control-process quiescence and a
+stable service invocation before accepting readiness. It never restarts Docker,
+cancels a stop job, or renews the startup budget. Build, stage and retirement
+deadlines are unchanged.
 Only dependency downloads are shared through BuildKit cache mounts. Compiled
 Cargo targets remain inside the content-keyed image layer, preventing source
 snapshots with normalized timestamps from reusing stale target-cache binaries.
@@ -141,6 +149,27 @@ extending the maintained work-services state convention. It serializes this
 fixture across all worktrees; HOME/XDG variables do not redirect it. Completed
 receipts and captured source/output remain there for review. The ordinary
 operator owns this synthetic-fixture state; it is not root admission authority.
+Before creating a new startup record, the driver verifies the fixed installed
+launcher, its root-owned immutable helper bytes, and that helper's closed
+`native-fixture-profile` response. An older helper fails readiness before any
+Docker request or new journal; it is never a compatibility fallback. The same
+Journal lock excludes supported helper transitions throughout the run. Existing
+legacy effect-bearing HOLD under an incompatible helper requires maintained recovery-code
+admission; it does not authorize manual journal deletion or a temporary lock.
+Before the first socket-activating request, the driver fsyncs an empty starting
+record. The maintained idle controller shares this same fixed lock and retains
+a shared shutdown fence through its final idle check and stop; the driver owns
+it exclusively. Schema 2 adds a bounded canonical retention projection over the
+whole existing journal, with starting, held or released disposition. A legacy,
+corrupt or unresolved journal prevents idle shutdown; it is never migrated by
+the timer. Only the driver's complete terminal validator can form a released
+projection. Missing engine identity is allowed only for an empty pre-effect
+startup record, which a later invocation validates and retires without invoking
+the engine or resuming test stages, even if helper compatibility is unavailable.
+An idle reader cannot prove the writer's fsync acknowledgment. Released bytes
+may be visible after a failed directory sync, but resource retirement was already
+established before those bytes were formed; engine idle shutdown remains safe.
+The driver still reports durability unconfirmed and never treats that as PASS.
 Docker daemon writers are trusted and must cooperate with this fixture owner.
 Random run names and the shared lock serialize maintained fixture runs; they do
 not exclude external Docker writers. Volume inspect followed by deletion by name
@@ -177,6 +206,17 @@ ciphertext. Consumers supply a compatible glibc runtime, fixed service account
 and reviewed custody. The source-only Dockerfile context excludes operator
 configuration and vault data. Publishing or consuming an artifact requires its
 own source review; a successful local build grants no runtime acceptance.
+
+The optional `bootstrap` target packages the CLI, fixed inert sleep command and
+loader/library closure from the same pinned builder, plus CA trust and a file
+hash manifest. It contains only the root account; the consuming image owner must
+add its immutable service account/policy and obtain source, native and provider
+acceptance. Its configuration must match `revealfleet-inert-bootstrap/v1`, with
+explicit no-restart and never-persist-rootfs settings and no additional execution
+or network service surfaces. The Fly read-only observer reports this config
+match separately from image/mount equality. Neither config match nor image build
+grants provisioning authority: OIDC, exclusive control credentials and the
+original pipe/exit proof remain required.
 
 The existing `set` command supports create-only scoped import with
 `set --service-uid <uid> <approved-secret-path> --service-request <request.json>`. It requires root and loads the
