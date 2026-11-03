@@ -1244,6 +1244,14 @@ fn independent_backup(policy: &ServicePolicy) {
 }
 
 fn independent_restore() {
+    use std::{
+        io::Read,
+        os::{
+            fd::AsRawFd,
+            unix::fs::{MetadataExt, OpenOptionsExt},
+        },
+    };
+
     use revvault_core::service::backup::{
         native_restore_service_vault as restore_service_vault, BackupReceipt,
     };
@@ -1336,18 +1344,129 @@ fn independent_restore() {
         )
         .is_err()
     );
-    assert!(!root.exists());
-    assert!(fs::read_dir("/var/lib/revvault/services")
+    assert!(matches!(
+        fs::symlink_metadata(root),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ));
+    // Unpublished staging is deliberately held, not an active capability or
+    // recovery source. Later restores must leave this exact private tree alone.
+    let parent = root.parent().unwrap();
+    let entries = fs::read_dir(parent)
         .unwrap()
-        .next()
-        .is_none());
+        .take(2)
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        entries.len(),
+        1,
+        "interruption must retain one staging entry"
+    );
+    let held = &entries[0];
+    assert!(held
+        .file_name()
+        .unwrap()
+        .as_encoded_bytes()
+        .starts_with(b".service-restore-"));
+    let held_metadata = fs::symlink_metadata(held).unwrap();
+    assert!(held_metadata.file_type().is_dir());
+    assert_eq!(
+        (
+            held_metadata.uid(),
+            held_metadata.gid(),
+            held_metadata.mode() & 0o7777
+        ),
+        (0, 0, 0o700)
+    );
+    let held_identity = (held_metadata.dev(), held_metadata.ino());
+    let inventory = || {
+        let mut pending = vec![held.to_path_buf()];
+        let mut captured = BTreeMap::new();
+        let mut files = BTreeMap::new();
+        while let Some(path) = pending.pop() {
+            assert!(
+                captured.len() < 128,
+                "synthetic held inventory exceeds bound"
+            );
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            assert!(metadata.file_type().is_dir() || metadata.file_type().is_file());
+            assert_eq!(metadata.uid(), 0);
+            let relative = path.strip_prefix(held).unwrap().to_path_buf();
+            let digest = if metadata.file_type().is_dir() {
+                let directory = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&path)
+                    .unwrap();
+                let actual = directory.metadata().unwrap();
+                assert_eq!(
+                    (actual.dev(), actual.ino()),
+                    (metadata.dev(), metadata.ino())
+                );
+                for entry in
+                    fs::read_dir(format!("/proc/self/fd/{}", directory.as_raw_fd())).unwrap()
+                {
+                    assert!(pending.len() + captured.len() < 128);
+                    pending.push(path.join(entry.unwrap().file_name()));
+                }
+                None
+            } else {
+                assert_eq!(metadata.nlink(), 1);
+                assert!(metadata.len() <= 1024 * 1024);
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                    .open(&path)
+                    .unwrap();
+                let actual = file.metadata().unwrap();
+                assert_eq!(
+                    (actual.dev(), actual.ino()),
+                    (metadata.dev(), metadata.ino())
+                );
+                let mut bytes = zeroize::Zeroizing::new(Vec::new());
+                file.take(1024 * 1024 + 1).read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes.len() as u64, metadata.len());
+                let digest = hex::encode(Sha256::digest(&*bytes));
+                files.insert(relative.to_str().unwrap().to_owned(), digest.clone());
+                Some(digest)
+            };
+            captured.insert(
+                relative,
+                (
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.uid(),
+                    metadata.gid(),
+                    metadata.mode(),
+                    metadata.nlink(),
+                    digest,
+                ),
+            );
+        }
+        assert!(
+            files == receipt.files,
+            "held files differ from accepted checkpoint"
+        );
+        captured
+    };
+    let held_inventory = inventory();
+    let assert_held = || {
+        let metadata = fs::symlink_metadata(held).unwrap();
+        assert_eq!((metadata.dev(), metadata.ino()), held_identity);
+        assert!(
+            inventory() == held_inventory,
+            "held staging custody or bytes changed"
+        );
+    };
     // An empty or pending target is not an absent target and cannot be adopted.
     fs::create_dir(root).unwrap();
     assert!(restore_service_vault(&policy_file, &archive, &receipt.archive_sha256, &key).is_err());
+    assert_held();
     fs::write(root.join(".provisioning.toml"), "synthetic pending").unwrap();
     assert!(restore_service_vault(&policy_file, &archive, &receipt.archive_sha256, &key).is_err());
+    assert_held();
     fs::remove_file(root.join(".provisioning.toml")).unwrap();
     fs::remove_dir(root).unwrap();
+    assert_held();
     let mut child = Command::new("/usr/local/bin/revvault")
         .args([
             "--json",
@@ -1383,6 +1502,14 @@ fn independent_restore() {
         "service_restored"
     );
     assert!(!String::from_utf8_lossy(&result.stdout).contains("AGE-SECRET-KEY"));
+    assert_held();
+    let active_metadata = fs::symlink_metadata(root).unwrap();
+    assert_ne!(
+        (active_metadata.dev(), active_metadata.ino()),
+        held_identity,
+        "fresh restore must not adopt retained staging"
+    );
+    assert_eq!(fs::read_dir(parent).unwrap().take(3).count(), 2);
     for (name, expected) in &receipt.files {
         assert_eq!(
             hex::encode(Sha256::digest(fs::read(root.join(name)).unwrap())),
@@ -1391,6 +1518,7 @@ fn independent_restore() {
     }
     // Replay/populated target cannot replace an already restored capability.
     assert!(restore_service_vault(&policy_file, &archive, &receipt.archive_sha256, &key).is_err());
+    assert_held();
     let mut delivery = Command::new("/usr/local/bin/revvault");
     delivery
         .args(["run", "--service", "--", COMMAND])
