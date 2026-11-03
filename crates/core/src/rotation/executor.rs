@@ -437,9 +437,10 @@ fn append_log(
     verified: Option<bool>,
 ) -> anyhow::Result<()> {
     let log_dir = store.store_dir().join(".revvault");
-    std::fs::create_dir_all(&log_dir)?;
-
+    crate::service::assert_personal_path(&log_dir)?;
     let log_path = log_dir.join("rotation-log.jsonl");
+    crate::service::assert_personal_path(&log_path)?;
+    std::fs::create_dir_all(&log_dir)?;
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
