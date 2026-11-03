@@ -744,7 +744,15 @@ def main(argv=None):
                 fixture.reconcile()
             except (Hold, OSError, ValueError, KeyError):
                 pass  # Original HOLD persists; no success/removal is inferred.
-        print("HOLD: " + reason + "; native fixture did not complete; retained lifecycle journal.", file=sys.stderr)
+        if journal.failed:
+            detail = "journal durability unconfirmed; no cleanup attempted."
+        elif fixture:
+            detail = "native fixture did not complete; retained lifecycle journal."
+        elif journal.original is not None:
+            detail = "preflight did not complete; existing lifecycle journal unchanged."
+        else:
+            detail = "preflight did not complete; no fixture resources requested."
+        print("HOLD: " + reason + "; " + detail, file=sys.stderr)
         return 1
     finally:
         journal.close()

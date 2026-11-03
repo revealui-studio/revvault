@@ -2,6 +2,7 @@
 
 import copy
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -279,6 +280,60 @@ class JournalTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_preflight_hold_reports_actual_journal_state_without_creating_run(self):
+        for existing in (False, True):
+            with self.subTest(existing=existing):
+                if existing:
+                    journal = driver.Journal(self.directory)
+                    journal.save({"schema": 1, "fixture": "revvault-native-service-custody",
+                                  "run": "a" * 32, "status": "HOLD",
+                                  "engine": FakeEngine().identity, "source": None, "image": None,
+                                  "containers": {}, "volumes": {}, "provider_admission": "held"})
+                    journal.close()
+                path = self.directory / "current.json"
+                before = path.read_bytes() if existing else None
+                output = io.StringIO()
+                with patch.object(driver, "state_directory", return_value=self.directory), \
+                     patch.object(driver, "Engine", side_effect=driver.Hold("docker_command_timeout")), \
+                     patch.object(driver, "Fixture") as fixture, patch("sys.stderr", output):
+                    self.assertEqual(driver.main(["run"]), 1)
+                    fixture.assert_not_called()
+                self.assertEqual(path.read_bytes() if path.exists() else None, before)
+                self.assertEqual({entry.name for entry in self.directory.iterdir()},
+                                 {"lock", "current.json"} if existing else {"lock"})
+                self.assertIn("preflight did not complete", output.getvalue())
+                self.assertIn("existing lifecycle journal unchanged" if existing
+                              else "no fixture resources requested", output.getvalue())
+                self.assertNotIn("retained lifecycle journal", output.getvalue())
+
+    def test_initial_journal_replace_sync_failure_is_not_reported_as_unchanged(self):
+        journal = driver.Journal(self.directory)
+        journal.save({"schema": 1, "fixture": "revvault-native-service-custody",
+                      "run": "a" * 32, "status": "RETIRED_FAILED",
+                      "engine": FakeEngine().identity, "source": None, "image": None,
+                      "containers": {}, "volumes": {}, "provider_admission": "held"})
+        before = journal.path.read_bytes()
+        journal.close()
+        original_fsync = os.fsync
+
+        def directory_sync_failure(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("synthetic directory sync failure")
+            return original_fsync(fd)
+
+        output = io.StringIO()
+        with patch.object(driver, "state_directory", return_value=self.directory), \
+             patch.object(driver, "Engine", return_value=FakeEngine()), \
+             patch.object(driver, "Fixture") as fixture, patch("sys.stderr", output), \
+             patch.object(driver.os, "fsync", side_effect=directory_sync_failure):
+            self.assertEqual(driver.main(["run"]), 1)
+            fixture.assert_not_called()
+        after = (self.directory / "current.json").read_bytes()
+        self.assertNotEqual(after, before)  # Rename was visible; durability was not confirmed.
+        self.assertEqual(json.loads(after)["status"], "HOLD")
+        self.assertIn("journal durability unconfirmed; no cleanup attempted", output.getvalue())
+        self.assertNotIn("journal unchanged", output.getvalue())
 
     def test_fsynced_compare_and_swap_rejects_another_writer(self):
         journal = driver.Journal(self.directory)
