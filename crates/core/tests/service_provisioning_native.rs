@@ -9,7 +9,7 @@ use revvault_core::{
     service::ServicePolicy,
     Config, PassageStore,
 };
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::{
     collections::BTreeMap,
     fs,
@@ -121,6 +121,29 @@ fn assert_request_status(policy: &Path, request: &str, expected: &str) {
 
 fn command_success(program: &str, args: &[&str]) {
     assert!(Command::new(program).args(args).status().unwrap().success());
+}
+
+fn assert_one_success(outcomes: &[std::process::Output], stage: &str) {
+    // Keep failure evidence bounded and free of request, secret or vault bytes.
+    let evidence: Vec<_> = outcomes
+        .iter()
+        .map(|result| {
+            (
+                result.status.code(),
+                result.status.signal(),
+                result.stdout.len(),
+                result.stderr.len(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|result| result.status.success())
+            .count(),
+        1,
+        "{stage}: child evidence (exit code, signal, stdout bytes, stderr bytes): {evidence:?}"
+    );
 }
 
 fn as_user(command: &mut Command, uid: u32) {
@@ -477,8 +500,12 @@ fn native_service_provisioning_and_kernel_denial() {
         &plan.recipients_file,
     )
     .unwrap();
+    // Finish both full source checks before either receiver's deadline starts.
+    let requests: Vec<_> = (0..2)
+        .map(|_| request_file(input, "resume", None, None))
+        .collect();
     let mut contenders = Vec::new();
-    for _ in 0..2 {
+    for request in requests {
         contenders.push(
             Command::new("/usr/local/bin/revvault")
                 .args([
@@ -488,7 +515,7 @@ fn native_service_provisioning_and_kernel_denial() {
                     input.to_str().unwrap(),
                     "--resume",
                     "--service-request",
-                    &request_file(input, "resume", None, None),
+                    &request,
                 ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -500,13 +527,7 @@ fn native_service_provisioning_and_kernel_denial() {
         .into_iter()
         .map(|child| child.wait_with_output().unwrap())
         .collect();
-    assert_eq!(
-        outcomes
-            .iter()
-            .filter(|result| result.status.success())
-            .count(),
-        1
-    );
+    assert_one_success(&outcomes, "resume after store interruption");
     let resumed = outcomes
         .iter()
         .find(|result| result.status.success())
@@ -678,8 +699,12 @@ fn native_service_provisioning_and_kernel_denial() {
     assert!(resume_service_vault(after_input).is_err());
     assert_eq!(fs::read(&after_plan.identity_file).unwrap(), after_identity);
     fs::write(after_input, toml::to_string(&after_policy).unwrap()).unwrap();
-    let contenders: Vec<_> = (0..2)
-        .map(|_| {
+    let requests: Vec<_> = (0..2)
+        .map(|_| request_file(after_input, "resume", None, None))
+        .collect();
+    let contenders: Vec<_> = requests
+        .into_iter()
+        .map(|request| {
             Command::new("/usr/local/bin/revvault")
                 .args([
                     "--json",
@@ -688,7 +713,7 @@ fn native_service_provisioning_and_kernel_denial() {
                     after_input.to_str().unwrap(),
                     "--resume",
                     "--service-request",
-                    &request_file(after_input, "resume", None, None),
+                    &request,
                 ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -700,13 +725,7 @@ fn native_service_provisioning_and_kernel_denial() {
         .into_iter()
         .map(|child| child.wait_with_output().unwrap())
         .collect();
-    assert_eq!(
-        outcomes
-            .iter()
-            .filter(|outcome| outcome.status.success())
-            .count(),
-        1
-    );
+    assert_one_success(&outcomes, "resume after capability interruption");
     assert_eq!(fs::read(&after_plan.policy_file).unwrap(), after_capability);
     assert_eq!(fs::read(&after_plan.identity_file).unwrap(), after_identity);
     assert!(!after_plan
@@ -1151,13 +1170,7 @@ fn independent_backup(policy: &ServicePolicy) {
         .into_iter()
         .map(|child| child.wait_with_output().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(
-        outcomes
-            .iter()
-            .filter(|result| result.status.success())
-            .count(),
-        1
-    );
+    assert_one_success(&outcomes, "independent checkpoint contention");
     assert!(!import.wait_with_output().unwrap().status.success());
     let cli = outcomes
         .iter()

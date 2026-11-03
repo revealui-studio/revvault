@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 from pathlib import Path
 import tempfile
 import unittest
@@ -1015,6 +1016,35 @@ class SnapshotTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_native_artifacts_use_the_production_build_profile(self):
+        production = (driver.ROOT / "Dockerfile").read_text()
+        fixture = (driver.ROOT / driver.DOCKERFILE).read_text()
+
+        def profile(recipe, verb):
+            commands = []
+            for line in recipe.replace("\\\n", " ").splitlines():
+                for segment in line.split("&&"):
+                    if "cargo " + verb not in segment:
+                        continue
+                    tokens = shlex.split(segment, comments=True)
+                    for index, token in enumerate(tokens[:-1]):
+                        if token == "cargo" and tokens[index + 1] == verb:
+                            args = tokens[index + 2:]
+                            if ";" in args:
+                                args = args[:args.index(";")]
+                            commands.append(args)
+            self.assertEqual(len(commands), 1, "build profile must be unambiguous")
+            args = commands[0]
+            if "--profile" in args:
+                return args[args.index("--profile") + 1]
+            return "release" if "--release" in args else "debug"
+
+        expected = profile(production, "build")
+        self.assertEqual(profile(fixture, "build"), expected)
+        self.assertEqual(profile(fixture, "test"), expected)
+        self.assertIn("/app/target/" + expected + "/revvault", fixture)
+        self.assertIn("/app/target/" + expected + "/deps/service_provisioning_native-", fixture)
 
     def test_snapshot_returns_complete_captured_manifest(self):
         archive_hash, manifest = driver.source_snapshot(self.root, self.root / "snapshot.tar")
