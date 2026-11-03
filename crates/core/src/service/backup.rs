@@ -158,37 +158,9 @@ fn validate_payload(checkpoint: &Checkpoint, policy: &ServicePolicy) -> Result<(
     {
         return Err(denied());
     }
-    let names = file_names(policy);
-    if checkpoint.files.len() != names.len()
-        || checkpoint.files.keys().any(|name| !names.contains(name))
-        || checkpoint
-            .files
-            .values()
-            .any(|bytes| bytes.len() > FILE_LIMIT)
-    {
-        return Err(denied());
-    }
-    for name in ["policy.toml", "identity.txt", "store/.age-recipients"] {
-        if !checkpoint.files.contains_key(name) {
-            return Err(denied());
-        }
-    }
-    let policy_bytes = toml::to_string(policy).map_err(|_| denied())?;
-    if checkpoint.files["policy.toml"].as_slice() != policy_bytes.as_bytes() {
-        return Err(denied());
-    }
-    let text = std::str::from_utf8(&checkpoint.files["identity.txt"]).map_err(|_| denied())?;
-    let identity = crate::Identity::from_text(text).map_err(|_| denied())?;
-    if identity.as_identities().len() != 1 {
-        return Err(denied());
-    }
-    let recipient_text =
-        std::str::from_utf8(&checkpoint.files["store/.age-recipients"]).map_err(|_| denied())?;
-    let recipients = crate::crypto::parse_recipients(recipient_text).map_err(|_| denied())?;
-    let service_recipient = identity.default_recipient().to_string();
-    if recipients.len() != 1
-        || recipients[0].to_string() != service_recipient
-        || checkpoint.recovery_recipient == service_recipient
+    let service_recipient =
+        validate_custody_files(&checkpoint.files, policy, CustodyShape::Complete)?;
+    if checkpoint.recovery_recipient == service_recipient
         || checkpoint
             .recovery_recipient
             .parse::<x25519::Recipient>()
@@ -196,9 +168,63 @@ fn validate_payload(checkpoint: &Checkpoint, policy: &ServicePolicy) -> Result<(
     {
         return Err(denied());
     }
-    // Validate ciphertext against its preserved service identity without printing
-    // plaintext or writing a temporary identity file.
-    for (name, bytes) in &checkpoint.files {
+    Ok(())
+}
+
+/// Exact operation-specific custody shape. An import may leave other configured
+/// selectors absent; a recovery checkpoint must contain all of them.
+pub(crate) enum CustodyShape<'a> {
+    Fresh,
+    Imported(&'a str),
+    Complete,
+}
+
+fn validate_custody_files(
+    files: &BTreeMap<String, CustodyBytes>,
+    policy: &ServicePolicy,
+    shape: CustodyShape<'_>,
+) -> Result<String> {
+    let names = file_names(policy);
+    if files.len() > 35
+        || files.keys().any(|name| !names.contains(name))
+        || files.values().any(|bytes| bytes.len() > FILE_LIMIT)
+        || files.values().map(|bytes| bytes.len()).sum::<usize>() > LIMIT
+    {
+        return Err(denied());
+    }
+    match shape {
+        CustodyShape::Fresh if files.len() != 3 => return Err(denied()),
+        CustodyShape::Complete if files.len() != names.len() => return Err(denied()),
+        CustodyShape::Imported(selector)
+            if !policy.allows_read(selector)
+                || !files.contains_key(&format!("store/{selector}.age")) =>
+        {
+            return Err(denied())
+        }
+        _ => {}
+    }
+    for name in ["policy.toml", "identity.txt", "store/.age-recipients"] {
+        if !files.contains_key(name) {
+            return Err(denied());
+        }
+    }
+    let policy_bytes = toml::to_string(policy).map_err(|_| denied())?;
+    if files["policy.toml"].as_slice() != policy_bytes.as_bytes() {
+        return Err(denied());
+    }
+    let text = std::str::from_utf8(&files["identity.txt"]).map_err(|_| denied())?;
+    let identity = crate::Identity::from_text(text).map_err(|_| denied())?;
+    if identity.as_identities().len() != 1 {
+        return Err(denied());
+    }
+    let recipient_text =
+        std::str::from_utf8(&files["store/.age-recipients"]).map_err(|_| denied())?;
+    let recipients = crate::crypto::parse_recipients(recipient_text).map_err(|_| denied())?;
+    let service_recipient = identity.default_recipient().to_string();
+    if recipients.len() != 1 || recipients[0].to_string() != service_recipient {
+        return Err(denied());
+    }
+    for (name, bytes) in files {
         if name.ends_with(".age") {
             let plaintext = crate::crypto::decrypt(bytes, &identity).map_err(|_| denied())?;
             if plaintext.expose_secret().len() > FILE_LIMIT {
@@ -206,6 +232,74 @@ fn validate_payload(checkpoint: &Checkpoint, policy: &ServicePolicy) -> Result<(
             }
         }
     }
+    Ok(service_recipient)
+}
+
+/// Shared custody inventory for checkpoints and receiver postconditions. Caller
+/// retains the fixed custody lock through validation and local journal completion.
+fn read_custody(policy: &ServicePolicy) -> Result<BTreeMap<String, CustodyBytes>> {
+    let config = policy.config();
+    let root = config.store_dir.parent().ok_or_else(denied)?;
+    let names = file_names(policy);
+    let allowed_dirs = directories(&names);
+    let mut actual_dirs = Vec::new();
+    let mut files = BTreeMap::new();
+    let mut total = 0;
+    for (index, entry) in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .enumerate()
+    {
+        if index > 1024 {
+            return Err(denied());
+        }
+        let entry = entry.map_err(|_| denied())?;
+        let path = entry.path();
+        let relative = path.strip_prefix(root).map_err(|_| denied())?;
+        let m = fs::symlink_metadata(path)?;
+        immutable_path(path)?;
+        if m.is_dir() {
+            if (!relative.as_os_str().is_empty() && !allowed_dirs.contains(&relative.to_path_buf()))
+                || m.gid() != policy.uid
+                || m.mode() & 0o7777 != 0o750
+            {
+                return Err(denied());
+            }
+            if !relative.as_os_str().is_empty() {
+                actual_dirs.push(relative.to_path_buf());
+            }
+        } else {
+            let name = relative.to_str().ok_or_else(denied)?;
+            if !names.iter().any(|allowed| allowed == name) {
+                return Err(denied());
+            }
+            let (gid, mode) = if name == "policy.toml" {
+                (0, 0o644)
+            } else {
+                (policy.uid, 0o640)
+            };
+            private_file(path, gid, mode)?;
+            let bytes = read_limited(path, FILE_LIMIT)?;
+            total += bytes.len();
+            if total > LIMIT {
+                return Err(denied());
+            }
+            files.insert(name.into(), bytes.to_vec().into());
+        }
+    }
+    actual_dirs.sort();
+    if actual_dirs != directories(&files.keys().cloned().collect::<Vec<_>>()) {
+        return Err(denied());
+    }
+    Ok(files)
+}
+
+pub(crate) fn verify_receiver_custody(uid: u32, shape: CustodyShape<'_>) -> Result<()> {
+    root_only()?;
+    let policy = ServicePolicy::for_import(uid)?;
+    init::validate_service_account_and_commands(&policy)?;
+    let files = read_custody(&policy)?;
+    validate_custody_files(&files, &policy, shape)?;
     Ok(())
 }
 
@@ -241,54 +335,14 @@ pub fn backup_service_vault(uid: u32, recipient: &str, output: &Path) -> Result<
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         _ => return Err(denied()),
     }
-    let names = file_names(&policy);
-    let dirs = directories(&names);
-    let mut checkpoint = Checkpoint {
+    let checkpoint = Checkpoint {
         version: 1,
         uid,
         checkpoint: uuid::Uuid::new_v4().to_string(),
         recovery_recipient: recovery.to_string(),
         commands: command_digests(&policy)?,
-        files: BTreeMap::new(),
+        files: read_custody(&policy)?,
     };
-    // Reject pending initialization, metadata extras, unexpected selectors,
-    // symlinks, hardlinks and unsafe ownership anywhere in the namespace.
-    for (index, entry) in walkdir::WalkDir::new(&root)
-        .follow_links(false)
-        .into_iter()
-        .enumerate()
-    {
-        if index > 1024 {
-            return Err(denied());
-        }
-        let entry = entry.map_err(|_| denied())?;
-        let path = entry.path();
-        let relative = path.strip_prefix(&root).map_err(|_| denied())?;
-        let m = fs::symlink_metadata(path)?;
-        immutable_path(path)?;
-        if m.is_dir() {
-            if (!relative.as_os_str().is_empty() && !dirs.contains(&relative.to_path_buf()))
-                || m.gid() != uid
-                || m.mode() & 0o7777 != 0o750
-            {
-                return Err(denied());
-            }
-        } else {
-            let name = relative.to_str().ok_or_else(denied)?;
-            if !names.iter().any(|allowed| allowed == name) {
-                return Err(denied());
-            }
-            let (gid, mode) = if name == "policy.toml" {
-                (0, 0o644)
-            } else {
-                (uid, 0o640)
-            };
-            private_file(path, gid, mode)?;
-            checkpoint
-                .files
-                .insert(name.into(), read_limited(path, FILE_LIMIT)?.to_vec().into());
-        }
-    }
     validate_payload(&checkpoint, &policy)?;
     let bytes = Zeroizing::new(serde_json::to_vec(&checkpoint).map_err(|_| denied())?);
     if bytes.len() > LIMIT {
@@ -309,12 +363,7 @@ pub fn backup_service_vault(uid: u32, recipient: &str, output: &Path) -> Result<
             .map(|(name, bytes)| (name.clone(), digest(bytes)))
             .collect(),
     };
-    let mut pending = tempfile::NamedTempFile::new_in(parent)?;
-    init::set_service_permissions(pending.path(), 0, 0o600)?;
-    pending.write_all(&encrypted)?;
-    pending.as_file().sync_all()?;
-    pending.persist_noclobber(output).map_err(|_| denied())?;
-    fs::File::open(parent)?.sync_all()?;
+    init::publish_noreplace(output, &encrypted, 0, 0o600, || Ok(())).map_err(|_| denied())?;
     Ok(receipt)
 }
 
@@ -427,9 +476,7 @@ fn restore_checkpoint(
     // All authority, source, archive and payload checks precede target creation.
     let parent = target.parent().ok_or_else(denied)?;
     init::ensure_service_parent(parent)?;
-    let staging = tempfile::Builder::new()
-        .prefix(".service-restore-")
-        .tempdir_in(parent)?;
+    let staging = init::ServiceStaging::new(parent, ".service-restore-")?;
     let names = checkpoint.files.keys().cloned().collect::<Vec<_>>();
     let dirs = directories(&names);
     for dir in &dirs {
@@ -455,7 +502,6 @@ fn restore_checkpoint(
     for dir in dirs.iter().rev() {
         fs::File::open(staging.path().join(dir))?.sync_all()?;
     }
-    init::set_service_permissions(staging.path(), policy.uid, 0o750)?;
     fs::File::open(staging.path())?.sync_all()?;
     if interrupt {
         return Err(denied());
@@ -465,8 +511,7 @@ fn restore_checkpoint(
     if let Some(guard) = admission {
         guard.recheck()?;
     }
-    init::publish_new_service_store(staging.path(), target)?;
-    fs::File::open(parent)?.sync_all()?;
+    init::publish_new_service_store(staging, target, policy.uid)?;
     Ok(plan)
 }
 
@@ -591,6 +636,66 @@ mod tests {
             .files
             .remove("store/revealfleet/publisher/synthetic-key.age");
         assert!(validate_payload(&checkpoint, &policy).is_err());
+    }
+
+    #[test]
+    fn receiver_postconditions_distinguish_fresh_partial_import_and_complete_restore() {
+        let (mut policy, mut checkpoint) = fixture();
+        let selected = "revealfleet/publisher/synthetic-key";
+        policy.secrets.insert(
+            "REVEALFLEET_SECOND_SECRET".into(),
+            "revealfleet/publisher/second-key".into(),
+        );
+        checkpoint.files.insert(
+            "policy.toml".into(),
+            toml::to_string(&policy).unwrap().into_bytes().into(),
+        );
+        // One of two configured selectors is a valid import, not a complete backup.
+        assert!(validate_custody_files(
+            &checkpoint.files,
+            &policy,
+            CustodyShape::Imported(selected)
+        )
+        .is_ok());
+        assert!(
+            validate_custody_files(&checkpoint.files, &policy, CustodyShape::Complete).is_err()
+        );
+        assert!(validate_custody_files(&checkpoint.files, &policy, CustodyShape::Fresh).is_err());
+        assert!(validate_custody_files(
+            &checkpoint.files,
+            &policy,
+            CustodyShape::Imported("revealfleet/publisher/second-key")
+        )
+        .is_err());
+        checkpoint.files.remove(&format!("store/{selected}.age"));
+        assert!(validate_custody_files(&checkpoint.files, &policy, CustodyShape::Fresh).is_ok());
+        assert!(validate_custody_files(
+            &checkpoint.files,
+            &policy,
+            CustodyShape::Imported(selected)
+        )
+        .is_err());
+        checkpoint.files.remove("identity.txt");
+        assert!(validate_custody_files(&checkpoint.files, &policy, CustodyShape::Fresh).is_err());
+    }
+
+    #[test]
+    fn receiver_import_postcondition_checks_every_present_ciphertext() {
+        let (policy, mut checkpoint) = fixture();
+        let selected = "revealfleet/publisher/synthetic-key";
+        let other_identity = x25519::Identity::generate();
+        checkpoint.files.insert(
+            format!("store/{selected}.age"),
+            crate::crypto::encrypt(b"synthetic", &[other_identity.to_public()])
+                .unwrap()
+                .into(),
+        );
+        assert!(validate_custody_files(
+            &checkpoint.files,
+            &policy,
+            CustodyShape::Imported(selected)
+        )
+        .is_err());
     }
 
     #[test]

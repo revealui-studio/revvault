@@ -114,6 +114,58 @@ policy; backup storage holds only the encrypted archive.
 It verifies retained-volume replacement separately from independent fresh-volume
 restore; neither regenerates the original service identity.
 
+The CI job and local validation share the fixed fixture owner:
+`python3 crates/core/tests/service_provisioning_driver.py run`. It snapshots the
+Cargo/crates build inputs, builds the existing Dockerfile, and runs its exact
+image ID. It accepts no arbitrary image, command, host mount or endpoint. The
+configured local Linux Docker Engine context and daemon identity are retained
+and rechecked. The receiver profile requires native Linux x86_64: the engine and
+image architectures are verified, with a fixed `linux/amd64` fixture target and
+no platform environment override or implicit emulation acceptance. The complete
+captured source manifest is rechecked before building. Original container IDs,
+volume creation identities, source digest,
+exit status and output hashes are journaled before custody handoff.
+Native success additionally requires the named test's final outer libtest result
+with exactly one passed, zero failed/ignored/filtered tests, and the maintained
+stage markers. The original stage's nested child-test summary is not an outer
+completion. Exit zero, empty output or skipped tests cannot establish success.
+The fixed build uses the Docker Engine's built-in default builder; alternate
+builder/backend environment selection is rejected.
+Only dependency downloads are shared through BuildKit cache mounts. Compiled
+Cargo targets remain inside the content-keyed image layer, preventing source
+snapshots with normalized timestamps from reusing stale target-cache binaries.
+
+The private, fsynced journal lives outside worktrees at the operator's passwd
+home under `.local/share/revealfleet/work-services/native-service-custody/revvault`,
+extending the maintained work-services state convention. It serializes this
+fixture across all worktrees; HOME/XDG variables do not redirect it. Completed
+receipts and captured source/output remain there for review. The ordinary
+operator owns this synthetic-fixture state; it is not root admission authority.
+Docker daemon writers are trusted and must cooperate with this fixture owner.
+Random run names and the shared lock serialize maintained fixture runs; they do
+not exclude external Docker writers. Volume inspect followed by deletion by name
+is not an atomic immutable-identity operation. Observed identity drift holds the
+run, but a hostile concurrent daemon writer is outside this validation boundary.
+Every stage confirms the original container is terminal, removes that exact ID,
+and confirms its absence before replacement or volume removal. A timed-out client
+does not establish container termination. Missing or changed original objects,
+daemon/context changes, and lost removal responses remain HOLD without replay.
+Docker clients have a dedicated process group; retained process identity,
+subreaping and pidfds cover client descendants, including changed sessions.
+Client retirement does not prove daemon-side build/create retirement. An
+unconfirmed original build remains HOLD. A journal directory-fsync failure after
+replacement stops this owner without further cleanup or success claims.
+
+`python3 crates/core/tests/service_provisioning_driver.py reconcile` addresses
+only the original journaled objects. After interruption, `run` also reconciles
+the original run and exits without launching new stages. A subsequent invocation
+may start fresh only after retirement is confirmed. Abrupt parent death, host
+loss or cancellation can prevent cleanup; the journal remains unresolved, and
+ephemeral CI host loss can also lose its local evidence. Neither an EXIT handler
+nor an `always()` CI step is a guarantee of retirement. The runner must retain
+HOLD when proof is unavailable. Unit tests exercise lifecycle failures without
+Docker; they are not native execution evidence.
+
 Compilation and default suite results do not count as native execution. This
 primitive fixture does not establish acceptance of the three coding launchers,
 the publisher production image, GitHub permissions, or hosted publication.
@@ -186,12 +238,38 @@ completion still records provider admission held. Failed, truncated, abandoned,
 uncertain and completed claims all reject reuse; no cleanup or retry deletes them.
 Distinct requests still obey existing create-only custody and locking rules.
 
-Current completion returns through normal CLI output and destroys the deadline
-guard on return. There is no irreversible terminal seal or signed terminal frame.
-The synchronous dispatch tests do not prove absence of hidden threads, pending
-kernel work or writable shared mappings. Those restrictions, output-pipe custody,
-exact postconditions and native adverse proof remain required before provider
-execution acceptance. Local completion cannot authorize another generation.
+The dedicated receiver now requires native Linux x86_64 and kernel filter-count
+readback (Linux 5.9 or newer). Before request or custody access it checks that it
+is the process leader with one task, no children or tracer, no SHARED mappings,
+and no inherited sockets, terminals or anonymous-inode descriptors. Regular
+files, directories, pipes and `/dev/null` are supported. This is a noninteractive
+automation profile; an ordinary terminal invocation is not an accepted receiver
+launch. The source-bound fresh executable, loader and trusted process ancestry
+remain required: a late census cannot detect earlier detached work.
+
+An irreversible TSYNC seccomp allowlist prevents later thread/process creation,
+exec, asynchronous I/O submission, shared mappings, descriptor transfer and
+networking. Admission verifies the actual filter-count increase and kernel mode,
+not just a successful syscall return. The timer likewise verifies a real kernel
+ID and a positive bounded one-shot interval. The future outbound authenticated
+handshake is not implemented or admitted by this local profile.
+
+Before writing local completion, the receiver drops plaintext input, reacquires
+the custody lock, verifies exact operation-specific contents, permissions,
+identity/recipient consistency and every present ciphertext, and rechecks source
+and request bindings. Fresh initialization, a selected partial import and full
+restore require different inventories. This lock covers verification and journal
+completion; it is not one uninterrupted mutation-to-completion lock.
+
+Current completion still returns through normal CLI output and destroys the
+deadline guard on return. There is no irreversible terminal seal or signed
+terminal frame. Request v1 contains no admitted generation, external execution
+witness, ephemeral receiver signing context or authenticated original output
+capability. These must come from the maintained shared admission contract before
+seal-and-emit and its exact parser can be wired. The profile does not prove that
+pending kernel I/O or a remote provider effect has stopped. Local completion
+cannot authorize another generation; native custody and provider acceptance
+remain separate requirements.
 
 Read-only reconciliation uses the existing command:
 `init --service-policy <original-policy> --service-request <original-request.json> --request-status --json`.

@@ -17,6 +17,8 @@ use std::{
     time::Duration,
 };
 
+mod execution_profile;
+
 const LIMIT: u64 = 65_536;
 // A canonical claim adds a fixed wrapper and explicit nullable metadata.
 const RECORD_LIMIT: u64 = LIMIT + 1024;
@@ -32,15 +34,24 @@ fn denied() -> RevvaultError {
 /// Timers do not survive exec or bound descendants/pending kernel I/O. The current
 /// receiver executes no children. Provider fencing/termination remains separate.
 pub struct ServiceReceiverDeadline {
-    timer: libc::timer_t,
+    // Kernel timer ID, not libc's opaque timer_t wrapper.
+    timer: libc::c_int,
+    profile: Option<execution_profile::ExecutionProfile>,
 }
 
 impl ServiceReceiverDeadline {
     pub fn start() -> Result<Self> {
-        if unsafe { libc::geteuid() } != 0 {
+        if !cfg!(all(target_arch = "x86_64", target_pointer_width = "64"))
+            || unsafe { libc::geteuid() } != 0
+        {
             return Err(crate::service::denied());
         }
-        Self::arm(Duration::from_secs(SECONDS as u64))
+        // Only the source-bound fresh CLI receiver entry may call this. No
+        // capability reads, runtime, handshake or custody mutation precedes it.
+        let mut deadline = Self::arm(Duration::from_secs(SECONDS as u64))?;
+        deadline.profile =
+            Some(execution_profile::ExecutionProfile::enter().map_err(|_| denied())?);
+        Ok(deadline)
     }
 
     fn arm(duration: Duration) -> Result<Self> {
@@ -49,22 +60,65 @@ impl ServiceReceiverDeadline {
         let mut event: libc::sigevent = unsafe { std::mem::zeroed() };
         event.sigev_notify = libc::SIGEV_SIGNAL;
         event.sigev_signo = libc::SIGKILL;
-        let mut timer = std::ptr::null_mut();
-        if unsafe { libc::timer_create(libc::CLOCK_MONOTONIC, &mut event, &mut timer) } != 0 {
+        if duration.is_zero() {
             return Err(denied());
         }
-        let guard = Self { timer };
+        // glibc timer_create uses an uninitialized internal kernel ID. Own the
+        // syscall output so an inherited false-success filter cannot fabricate
+        // creation through that intermediate value.
+        let mut timer: libc::c_int = -1;
+        if unsafe {
+            libc::syscall(
+                libc::SYS_timer_create,
+                libc::CLOCK_MONOTONIC,
+                &mut event,
+                &mut timer,
+            )
+        } != 0
+            || timer < 0
+        {
+            return Err(denied());
+        }
+        let guard = Self {
+            timer,
+            profile: None,
+        };
         let specification = libc::itimerspec {
             it_interval: libc::timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
             },
             it_value: libc::timespec {
-                tv_sec: duration.as_secs() as libc::time_t,
+                tv_sec: duration.as_secs().try_into().map_err(|_| denied())?,
                 tv_nsec: duration.subsec_nanos() as libc::c_long,
             },
         };
-        if unsafe { libc::timer_settime(timer, 0, &specification, std::ptr::null_mut()) } != 0 {
+        if unsafe {
+            libc::syscall(
+                libc::SYS_timer_settime,
+                timer,
+                0,
+                &specification,
+                std::ptr::null_mut::<libc::itimerspec>(),
+            )
+        } != 0
+        {
+            return Err(denied());
+        }
+        let mut observed: libc::itimerspec = unsafe { std::mem::zeroed() };
+        if unsafe { libc::syscall(libc::SYS_timer_gettime, timer, &mut observed) } != 0
+            || observed.it_interval.tv_sec != 0
+            || observed.it_interval.tv_nsec != 0
+            || observed.it_value.tv_sec < 0
+            || !(0..1_000_000_000).contains(&observed.it_value.tv_nsec)
+        {
+            return Err(denied());
+        }
+        let remaining = Duration::new(
+            observed.it_value.tv_sec as u64,
+            observed.it_value.tv_nsec as u32,
+        );
+        if remaining.is_zero() || remaining > duration {
             return Err(denied());
         }
         Ok(guard)
@@ -75,7 +129,7 @@ impl Drop for ServiceReceiverDeadline {
     fn drop(&mut self) {
         // Deletes only this timer. Process exit also destroys its owned timers.
         unsafe {
-            libc::timer_delete(self.timer);
+            libc::syscall(libc::SYS_timer_delete, self.timer);
         }
     }
 }
@@ -407,6 +461,9 @@ impl<'a> ServiceMutationGuard<'a> {
         invocation: ServiceInvocation,
     ) -> Result<Self> {
         let begin = || -> Result<Self> {
+            if deadline.profile.is_none() {
+                return Err(denied());
+            }
             if unsafe { libc::geteuid() } != 0 || unsafe { libc::getegid() } != 0 {
                 return Err(denied());
             }
@@ -582,8 +639,22 @@ impl<'a> ServiceMutationGuard<'a> {
         };
         // The initializer publishes its canonical policy only after validation;
         // fingerprints remain equal to the candidate's canonical source contract.
+        // Plaintext has no role in postcondition or completion evidence.
+        drop(secret);
+        let custody = crate::service::lock_custody(self.request.uid)?;
+        self.recheck()?;
+        use crate::service::backup::{verify_receiver_custody, CustodyShape};
+        let shape = match &self.invocation {
+            ServiceInvocation::Initialize { .. } | ServiceInvocation::Resume { .. } => {
+                CustodyShape::Fresh
+            }
+            ServiceInvocation::Import { selector, .. } => CustodyShape::Imported(selector),
+            ServiceInvocation::Restore { .. } => CustodyShape::Complete,
+        };
+        verify_receiver_custody(self.request.uid, shape).map_err(|_| denied())?;
         self.recheck()?;
         self.journal.complete().map_err(|_| denied())?;
+        drop(custody);
         Ok(result)
     }
 }

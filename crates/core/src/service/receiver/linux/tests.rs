@@ -368,3 +368,130 @@ fn every_observation_keeps_retry_and_provider_authority_denied() {
         }
     }
 }
+
+#[test]
+fn mutation_requires_private_profile_admission_before_request_or_custody_access() {
+    // A timer alone is deliberately insufficient, regardless of caller UID.
+    let deadline = ServiceReceiverDeadline::arm(Duration::from_secs(5)).unwrap();
+    let error = ServiceMutationGuard::begin(
+        &deadline,
+        Path::new("/absent/request"),
+        ServiceInvocation::Initialize {
+            policy: "/absent/policy".into(),
+        },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.to_string(), "revvault_service_request_denied");
+}
+
+#[test]
+fn deadline_rejects_inherited_false_success_for_creation_arming_and_readback() {
+    const CHILD: &str = "REVEALFLEET_SYNTHETIC_DEADLINE_SPOOF";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let number = match mode.as_str() {
+            "create" => libc::SYS_timer_create,
+            "arm" => libc::SYS_timer_settime,
+            "readback" => libc::SYS_timer_gettime,
+            _ => panic!("unknown synthetic timer mode"),
+        };
+        let mut instructions = [
+            libc::sock_filter {
+                code: 0x20,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            libc::sock_filter {
+                code: 0x15,
+                jt: 0,
+                jf: 1,
+                k: number as u32,
+            },
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_ERRNO,
+            },
+            libc::sock_filter {
+                code: 0x06,
+                jt: 0,
+                jf: 0,
+                k: libc::SECCOMP_RET_ALLOW,
+            },
+        ];
+        let program = libc::sock_fprog {
+            len: instructions.len() as u16,
+            filter: instructions.as_mut_ptr(),
+        };
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                libc::syscall(
+                    libc::SYS_seccomp,
+                    libc::SECCOMP_SET_MODE_FILTER,
+                    libc::SECCOMP_FILTER_FLAG_TSYNC,
+                    &program,
+                )
+            },
+            0
+        );
+        assert!(
+            ServiceReceiverDeadline::arm(Duration::from_secs(5)).is_err(),
+            "false-success {mode} admitted an unverified deadline"
+        );
+        return;
+    }
+    let executable = std::env::current_exe().unwrap();
+    for mode in ["create", "arm", "readback"] {
+        let output = std::process::Command::new(&executable)
+            .args(["--exact", "service::receiver::linux::tests::deadline_rejects_inherited_false_success_for_creation_arming_and_readback", "--test-threads=1"])
+            .env(CHILD, mode).output().unwrap();
+        assert!(output.status.success(), "{mode}: {:?}", output);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("test service::receiver::linux::tests::deadline_rejects_inherited_false_success_for_creation_arming_and_readback ... ok"), "{mode}: child did not execute the named timer probe: {stdout}");
+        assert!(
+            stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"),
+            "{mode}: child must execute exactly one probe, not a zero-selection success: {stdout}"
+        );
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn filter_readback_requires_actual_increment_mode_and_no_new_privs() {
+    use super::execution_profile::FilterState;
+    let before = FilterState::parse("NoNewPrivs: 0\nSeccomp: 0\nSeccomp_filters: 0\n").unwrap();
+    let after = FilterState::parse("NoNewPrivs: 1\nSeccomp: 2\nSeccomp_filters: 1\n").unwrap();
+    assert!(after.verifies_installation_after(&before));
+    assert!(!after.verifies_installation_after(&after));
+    let no_privs = FilterState::parse("NoNewPrivs: 0\nSeccomp: 2\nSeccomp_filters: 1\n").unwrap();
+    assert!(!no_privs.verifies_installation_after(&before));
+    let extra = FilterState::parse("NoNewPrivs: 1\nSeccomp: 2\nSeccomp_filters: 2\n").unwrap();
+    assert!(!extra.verifies_installation_after(&before));
+    let overflow =
+        FilterState::parse("NoNewPrivs: 1\nSeccomp: 2\nSeccomp_filters: 4294967295\n").unwrap();
+    assert!(!before.verifies_installation_after(&overflow));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn absent_ambiguous_or_unsupported_filter_state_denies() {
+    use super::execution_profile::FilterState;
+    let valid = "NoNewPrivs: 1\nSeccomp: 2\nSeccomp_filters: 1\n";
+    for text in [
+        valid.replace("Seccomp_filters: 1\n", ""),
+        format!("{valid}Seccomp_filters: 1\n"),
+        valid.replace("Seccomp: 2", "Seccomp: 1"),
+        valid.replace("NoNewPrivs: 1", "NoNewPrivs: 2"),
+        valid.replace("Seccomp_filters: 1", "Seccomp_filters: 0"),
+        valid.replace("Seccomp_filters: 1", "Seccomp_filters: +1"),
+        valid.replace("Seccomp_filters: 1", "Seccomp_filters: 4294967296"),
+    ] {
+        assert!(FilterState::parse(&text).is_err(), "{text}");
+    }
+}

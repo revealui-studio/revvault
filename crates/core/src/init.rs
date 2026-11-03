@@ -109,7 +109,6 @@ fn provision_service_vault(
         if let Some(guard) = admission {
             guard.recheck()?;
         }
-        let policy_parent = plan.policy_file.parent().ok_or_else(service_init_denied)?;
         let service_root = plan.store_dir.parent().ok_or_else(service_init_denied)?;
         let store_parent = service_root.parent().ok_or_else(service_init_denied)?;
         // Create only the fixed maintained service namespace, checking every
@@ -130,19 +129,16 @@ fn provision_service_vault(
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 _ => return Err(service_init_denied()),
             }
-            let staging = tempfile::Builder::new()
-                .prefix(".service-init-")
-                .tempdir_in(store_parent)?;
+            let staging = ServiceStaging::new(store_parent, ".service-init-")?;
             create_service_store(staging.path(), plan.gid)?;
-            write_service_intent(staging.path(), &policy)?;
+            write_service_intent(staging.path(), &policy, admission)?;
             // The completed store and root-only provenance are durable before
             // publication. Service-group access never includes write access.
-            set_service_permissions(staging.path(), plan.gid, 0o750)?;
             std::fs::File::open(staging.path())?.sync_all()?;
             if let Some(guard) = admission {
                 guard.recheck()?;
             }
-            publish_new_service_store(staging.path(), service_root)?;
+            publish_new_service_store(staging, service_root, plan.gid)?;
         }
         // Serialize create/resume finalization on immutable root-only provenance.
         let _lock = lock_service_intent(service_root)?;
@@ -163,22 +159,18 @@ fn provision_service_vault(
             return Err(service_init_denied());
         }
         if !published {
-            let mut capability = tempfile::NamedTempFile::new_in(policy_parent)?;
-            use std::io::Write;
-            capability.write_all(
+            // No-clobber capability publication is last. The shared descriptor
+            // publisher owns the temporary before its first content write.
+            publish_noreplace(
+                &plan.policy_file,
                 toml::to_string(&policy)
                     .map_err(|_| service_init_denied())?
                     .as_bytes(),
-            )?;
-            set_service_descriptor_permissions(capability.as_file(), 0, 0o644)?;
-            capability.as_file().sync_all()?;
-            // No-clobber capability publication is last. Active or concurrent
-            // capabilities cannot be overwritten by either create or resume.
-            if let Some(guard) = admission {
-                guard.recheck()?;
-            }
-            publish_noreplace(capability, &plan.policy_file).map_err(|_| service_init_denied())?;
-            // Shared publication syncs the same held parent used by rename.
+                0,
+                0o644,
+                || admission.map_or(Ok(()), |guard| guard.recheck()),
+            )
+            .map_err(|_| service_init_denied())?;
         }
         if interruption == 2 {
             return Err(service_init_denied());
@@ -292,18 +284,22 @@ fn service_intent(root: &Path, policy: &ServicePolicy) -> Result<ServiceProvisio
 }
 
 #[cfg(target_os = "linux")]
-fn write_service_intent(root: &Path, policy: &ServicePolicy) -> Result<()> {
-    use std::io::Write;
+fn write_service_intent(
+    root: &Path,
+    policy: &ServicePolicy,
+    admission: Option<&crate::service::receiver::ServiceMutationGuard<'_>>,
+) -> Result<()> {
     let intent = service_intent(root, policy)?;
-    let mut file = tempfile::NamedTempFile::new_in(root)?;
-    file.write_all(
+    publish_noreplace(
+        &root.join(".provisioning.toml"),
         toml::to_string(&intent)
             .map_err(|_| service_init_denied())?
             .as_bytes(),
-    )?;
-    set_service_descriptor_permissions(file.as_file(), 0, 0o600)?;
-    file.as_file().sync_all()?;
-    publish_noreplace(file, &root.join(".provisioning.toml")).map_err(|_| service_init_denied())?;
+        0,
+        0o600,
+        || admission.map_or(Ok(()), |guard| guard.recheck()),
+    )
+    .map_err(|_| service_init_denied())?;
     Ok(())
 }
 
@@ -432,23 +428,132 @@ pub(crate) fn ensure_service_parent(path: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn publish_new_service_store(source: &Path, destination: &Path) -> Result<()> {
-    let destination = std::ffi::CString::new(destination.as_os_str().as_encoded_bytes())
+pub(crate) struct ServiceStaging {
+    path: PathBuf,
+    parent: InitDirectory,
+    name: std::ffi::CString,
+    directory: std::fs::File,
+}
+
+#[cfg(target_os = "linux")]
+impl ServiceStaging {
+    pub(crate) fn new(parent: &Path, prefix: &str) -> Result<Self> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if !matches!(prefix, ".service-init-" | ".service-restore-") {
+            return Err(service_init_denied());
+        }
+        let (held_parent, _) = InitDirectory::open(parent, false)?;
+        // Convert temporary-directory ownership before any fallible content
+        // writes. TempDir's recursive pathname Drop ignores errors and could
+        // delete a replacement after rename. Failed/uncertain staging is held,
+        // never automatically removed or adopted by matching path metadata.
+        let path = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(parent)?
+            .keep();
+        held_parent.check_attached()?;
+        let name = std::ffi::CString::new(
+            path.file_name()
+                .ok_or_else(service_init_denied)?
+                .as_encoded_bytes(),
+        )
         .map_err(|_| service_init_denied())?;
-    let source = std::ffi::CString::new(source.as_os_str().as_encoded_bytes())
-        .map_err(|_| service_init_denied())?;
+        let directory = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&path)?;
+        let staging = Self {
+            path,
+            parent: held_parent,
+            name,
+            directory,
+        };
+        staging.check_attached()?;
+        staging
+            .directory
+            .set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        Ok(staging)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn check_attached(&self) -> Result<()> {
+        self.check_named(&self.parent, &self.name)
+    }
+
+    fn check_named(&self, parent: &InitDirectory, name: &std::ffi::CStr) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        parent.check_attached()?;
+        let named = init_stat_at(parent.fd(), name)?.ok_or_else(service_init_denied)?;
+        let actual = self.directory.metadata()?;
+        if named.st_mode & libc::S_IFMT != libc::S_IFDIR
+            || named.st_dev != actual.dev()
+            || named.st_ino != actual.ino()
+        {
+            return Err(service_init_denied());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn publish_new_service_store(
+    source: ServiceStaging,
+    destination: &Path,
+    gid: u32,
+) -> Result<()> {
+    let (parent, _) =
+        InitDirectory::open(destination.parent().ok_or_else(service_init_denied)?, false)?;
+    let destination = parent.entry(destination.file_name().ok_or_else(service_init_denied)?)?;
+    source.check_attached()?;
+    source.directory.sync_all()?;
+    parent.check_attached()?;
     if unsafe {
         libc::renameat2(
-            libc::AT_FDCWD,
-            source.as_ptr(),
-            libc::AT_FDCWD,
-            destination.as_ptr(),
+            source.parent.fd(),
+            source.name.as_ptr(),
+            parent.fd(),
+            destination.name.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
     } != 0
     {
-        return Err(service_init_denied());
+        return Err(std::io::Error::last_os_error().into());
     }
+    // No owner here has a mutating Drop. The old name may now name a different
+    // directory; neither success nor a later sync failure may delete it.
+    #[cfg(test)]
+    init_descriptor_hook(9);
+    source.check_named(&parent, &destination.name)?;
+    source.parent.check_attached()?;
+    parent.check_attached()?;
+    // Unpublished custody stays private even after a preparation failure.
+    // Apply final service access only to the held published directory, never
+    // by reopening the old temporary pathname (which can name a replacement).
+    #[cfg(test)]
+    init_publication_fault(7)?;
+    set_service_descriptor_permissions(&source.directory, gid, 0o750)?;
+    #[cfg(test)]
+    init_publication_fault(8)?;
+    source.directory.sync_all()?;
+    #[cfg(test)]
+    init_publication_fault(5)?;
+    source.parent.chain.last().unwrap().0.sync_all()?;
+    if !same_init_inode(
+        &source.parent.chain.last().unwrap().0,
+        &parent.chain.last().unwrap().0,
+    )? {
+        #[cfg(test)]
+        init_publication_fault(6)?;
+        parent.chain.last().unwrap().0.sync_all()?;
+    }
+    source.parent.check_attached()?;
+    parent.check_attached()?;
+    #[cfg(test)]
+    init_descriptor_hook(10);
+    source.check_named(&parent, &destination.name)?;
     Ok(())
 }
 
@@ -908,7 +1013,7 @@ impl InitEntry<'_> {
     }
 
     fn publish(&self, bytes: &[u8]) -> Result<std::fs::File> {
-        use std::io::{Seek, Write};
+        use std::io::Write;
         #[cfg(test)]
         init_descriptor_hook(10);
         let mut temporary = InitTemporary::create(self.directory)?;
@@ -916,8 +1021,24 @@ impl InitEntry<'_> {
         temporary.file.sync_all()?;
         #[cfg(test)]
         init_publication_fault(1)?;
+        self.publish_prepared(temporary, || Ok(()))
+    }
+
+    fn publish_prepared(
+        &self,
+        mut temporary: InitTemporary<'_>,
+        recheck: impl FnOnce() -> Result<()>,
+    ) -> Result<std::fs::File> {
+        use std::io::Seek;
+        if !same_init_inode(
+            &self.directory.chain.last().unwrap().0,
+            &temporary.directory.chain.last().unwrap().0,
+        )? {
+            return Err(init_denied());
+        }
         #[cfg(test)]
         init_descriptor_hook(11);
+        recheck()?;
         self.rename_file(&temporary.name, &temporary.file)?;
         temporary.published = true;
         #[cfg(test)]
@@ -937,11 +1058,20 @@ struct InitTemporary<'a> {
     name: std::ffi::CString,
     file: std::fs::File,
     published: bool,
+    retain_on_error: bool,
 }
 
 #[cfg(target_os = "linux")]
 impl<'a> InitTemporary<'a> {
     fn create(directory: &'a InitDirectory) -> Result<Self> {
+        Self::create_with_retention(directory, false)
+    }
+
+    fn create_retained(directory: &'a InitDirectory) -> Result<Self> {
+        Self::create_with_retention(directory, true)
+    }
+
+    fn create_with_retention(directory: &'a InitDirectory, retain_on_error: bool) -> Result<Self> {
         use std::os::fd::FromRawFd;
         for _ in 0..16 {
             let name = init_temporary_name();
@@ -964,6 +1094,7 @@ impl<'a> InitTemporary<'a> {
                     name,
                     file: unsafe { std::fs::File::from_raw_fd(fd) },
                     published: false,
+                    retain_on_error,
                 };
                 temporary
                     .file
@@ -983,7 +1114,7 @@ impl<'a> InitTemporary<'a> {
 impl Drop for InitTemporary<'_> {
     fn drop(&mut self) {
         use std::os::unix::fs::MetadataExt;
-        if self.published {
+        if self.published || self.retain_on_error {
             return;
         }
         // Check the observed inode before best-effort cleanup. This is not an
@@ -1190,37 +1321,47 @@ fn publish_init_file(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Linux custody must never fall back to link/unlink publication: a crash in
 /// that gap leaves an ambiguous multi-linked identity or service record.
-fn publish_noreplace(staged: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let (directory, _) = InitDirectory::open(parent, false)?;
-        let entry = directory.entry(path.file_name().ok_or_else(init_denied)?)?;
-        let source = std::ffi::CString::new(
-            staged
-                .path()
-                .file_name()
-                .ok_or_else(init_denied)?
-                .as_bytes(),
-        )
-        .map_err(|_| init_denied())?;
-        entry.rename_file(&source, staged.as_file())?;
-        directory.sync_chain()?;
-        entry.check_file(staged.as_file())?;
+#[cfg(target_os = "linux")]
+pub(crate) fn publish_noreplace(
+    path: &Path,
+    bytes: &[u8],
+    gid: u32,
+    mode: u32,
+    recheck: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use std::io::Write;
+    if !matches!(mode, 0o600 | 0o640 | 0o644) {
+        return Err(init_denied());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (directory, _) = InitDirectory::open(parent, false)?;
+    let entry = directory.entry(path.file_name().ok_or_else(init_denied)?)?;
+    let mut temporary = InitTemporary::create_retained(&directory)?;
+    // Failed service preparation is HOLD. No live TempPath or pathname-unlink
+    // destructor survives any write, permission, recheck or rename failure.
+    temporary.file.write_all(bytes)?;
+    set_service_descriptor_permissions(&temporary.file, gid, mode)?;
+    temporary.file.sync_all()?;
+    #[cfg(test)]
+    init_publication_fault(1)?;
+    entry.publish_prepared(temporary, || {
         directory.check_attached()?;
-        Ok(())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        staged
-            .persist_noclobber(path)
-            .map_err(|failure| RevvaultError::Io(failure.error))?;
-        Ok(())
-    }
+        recheck()?;
+        directory.check_attached()
+    })?;
+    directory.check_attached()?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn publish_noreplace(staged: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    staged
+        .persist_noclobber(path)
+        .map_err(|failure| RevvaultError::Io(failure.error))?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1270,14 +1411,13 @@ fn init_publication_fault(stage: u8) -> Result<()> {
     INIT_PUBLICATION_FAULT.with(|fault| {
         if fault.get() == stage {
             fault.set(0);
-            return Err(std::io::Error::new(
-                if stage == 3 {
-                    std::io::ErrorKind::Unsupported
-                } else {
-                    std::io::ErrorKind::Other
-                },
-                "synthetic initialization interruption",
-            )
+            return Err(if stage == 3 {
+                // Exercise the real unsupported-syscall error that must never
+                // select a link/unlink fallback for Linux custody publication.
+                std::io::Error::from_raw_os_error(libc::ENOSYS)
+            } else {
+                std::io::Error::other("synthetic initialization interruption")
+            }
             .into());
         }
         Ok(())
@@ -1467,29 +1607,420 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn service_store_publication_never_replaces_existing_directory_or_symlink() {
+        use std::os::unix::fs::MetadataExt;
         let temp = tempfile::tempdir().unwrap();
-        let staging = temp.path().join("staging");
         let destination = temp.path().join("destination");
-        std::fs::create_dir(&staging).unwrap();
-        std::fs::write(staging.join("synthetic-marker"), "candidate").unwrap();
+        let staging = ServiceStaging::new(temp.path(), ".service-init-").unwrap();
+        let held_path = staging.path().to_path_buf();
+        assert_eq!(std::fs::metadata(&held_path).unwrap().mode() & 0o777, 0o700);
+        std::fs::write(held_path.join("synthetic-marker"), "candidate").unwrap();
         std::fs::create_dir(&destination).unwrap();
-        assert!(publish_new_service_store(&staging, &destination).is_err());
-        assert!(staging.join("synthetic-marker").exists());
+        assert!(
+            publish_new_service_store(staging, &destination, unsafe { libc::getegid() }).is_err()
+        );
+        assert!(held_path.join("synthetic-marker").exists());
+        assert_eq!(std::fs::metadata(&held_path).unwrap().mode() & 0o777, 0o700);
         assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 0);
         std::fs::remove_dir(&destination).unwrap();
-        std::os::unix::fs::symlink(&staging, &destination).unwrap();
-        assert!(publish_new_service_store(&staging, &destination).is_err());
+        let staging = ServiceStaging::new(temp.path(), ".service-restore-").unwrap();
+        let held_path = staging.path().to_path_buf();
+        std::os::unix::fs::symlink(&held_path, &destination).unwrap();
+        assert!(
+            publish_new_service_store(staging, &destination, unsafe { libc::getegid() }).is_err()
+        );
+        assert!(held_path.exists());
         assert!(std::fs::symlink_metadata(&destination)
             .unwrap()
             .file_type()
             .is_symlink());
         std::fs::remove_file(&destination).unwrap();
-        publish_new_service_store(&staging, &destination).unwrap();
-        assert!(!staging.exists());
+        let staging = ServiceStaging::new(temp.path(), ".service-init-").unwrap();
+        let held_path = staging.path().to_path_buf();
+        std::fs::write(held_path.join("synthetic-marker"), "candidate").unwrap();
+        publish_new_service_store(staging, &destination, unsafe { libc::getegid() }).unwrap();
+        assert!(!held_path.exists());
+        assert_eq!(
+            std::fs::metadata(&destination).unwrap().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(std::fs::metadata(&destination).unwrap().gid(), unsafe {
+            libc::getegid()
+        });
         assert_eq!(
             std::fs::read_to_string(destination.join("synthetic-marker")).unwrap(),
             "candidate"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_staging_error_retains_unpublished_files_without_masking_error() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let staging = ServiceStaging::new(temp.path(), ".service-init-").unwrap();
+        let held_path = staging.path().to_path_buf();
+        fn failed(staging: ServiceStaging) -> Result<()> {
+            std::fs::write(staging.path().join("private-fixture"), "synthetic")?;
+            Err(std::io::Error::other("original staging write failure").into())
+        }
+        assert_eq!(
+            failed(staging).unwrap_err().to_string(),
+            "original staging write failure"
+        );
+        assert_eq!(
+            std::fs::read_to_string(held_path.join("private-fixture")).unwrap(),
+            "synthetic"
+        );
+        assert!(!temp.path().join("destination").exists());
+        assert_eq!(std::fs::metadata(&held_path).unwrap().mode() & 0o777, 0o700);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_staging_replaced_source_denies_without_deleting_either_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = ServiceStaging::new(temp.path(), ".service-init-").unwrap();
+        let path = staging.path().to_path_buf();
+        let detached = temp.path().join("retained-original");
+        std::fs::write(path.join("original"), "candidate").unwrap();
+        std::fs::rename(&path, &detached).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("sentinel"), "replacement").unwrap();
+        let destination = temp.path().join("destination");
+        assert!(
+            publish_new_service_store(staging, &destination, unsafe { libc::getegid() }).is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("sentinel")).unwrap(),
+            "replacement"
+        );
+        assert_eq!(
+            std::fs::read_to_string(detached.join("original")).unwrap(),
+            "candidate"
+        );
+        assert!(!destination.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_staging_never_cleans_recreated_old_path_after_publication_or_sync_failure() {
+        for fail_sync in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let staging = ServiceStaging::new(temp.path(), ".service-restore-").unwrap();
+            let path = staging.path().to_path_buf();
+            std::fs::write(path.join("candidate"), "synthetic").unwrap();
+            let replacement = path.clone();
+            INIT_DESCRIPTOR_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some((
+                    9,
+                    Box::new(move || {
+                        std::fs::create_dir(&replacement).unwrap();
+                        std::fs::write(replacement.join("sentinel"), "replacement").unwrap();
+                    }),
+                ));
+            });
+            if fail_sync {
+                INIT_PUBLICATION_FAULT.with(|fault| fault.set(5));
+            }
+            let destination = temp.path().join("destination");
+            let result =
+                publish_new_service_store(staging, &destination, unsafe { libc::getegid() });
+            if fail_sync {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "synthetic initialization interruption"
+                );
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(
+                std::fs::read_to_string(path.join("sentinel")).unwrap(),
+                "replacement"
+            );
+            assert_eq!(
+                std::fs::read_to_string(destination.join("candidate")).unwrap(),
+                "synthetic"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_staging_requires_destination_parent_sync_when_parents_differ() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_parent = temp.path().join("source");
+        let target_parent = temp.path().join("target");
+        std::fs::create_dir(&source_parent).unwrap();
+        std::fs::create_dir(&target_parent).unwrap();
+        let staging = ServiceStaging::new(&source_parent, ".service-init-").unwrap();
+        let path = staging.path().to_path_buf();
+        std::fs::write(path.join("candidate"), "synthetic").unwrap();
+        INIT_PUBLICATION_FAULT.with(|fault| fault.set(6));
+        let target = target_parent.join("destination");
+        let error =
+            publish_new_service_store(staging, &target, unsafe { libc::getegid() }).unwrap_err();
+        assert_eq!(error.to_string(), "synthetic initialization interruption");
+        assert!(!path.exists());
+        assert_eq!(
+            std::fs::read_to_string(target.join("candidate")).unwrap(),
+            "synthetic"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_staging_permission_and_metadata_sync_failures_never_report_success() {
+        use std::os::unix::fs::MetadataExt;
+        for (stage, mode) in [(7, 0o700), (8, 0o750)] {
+            let temp = tempfile::tempdir().unwrap();
+            let staging = ServiceStaging::new(temp.path(), ".service-init-").unwrap();
+            let source = staging.path().to_path_buf();
+            std::fs::write(source.join("candidate"), "synthetic").unwrap();
+            let target = temp.path().join("destination");
+            INIT_PUBLICATION_FAULT.with(|fault| fault.set(stage));
+            let error = publish_new_service_store(staging, &target, unsafe { libc::getegid() })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "synthetic initialization interruption");
+            assert!(!source.exists());
+            assert_eq!(std::fs::metadata(&target).unwrap().mode() & 0o777, mode);
+            assert_eq!(
+                std::fs::read_to_string(target.join("candidate")).unwrap(),
+                "synthetic"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_staging_replaced_published_target_denies_without_deleting_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = ServiceStaging::new(temp.path(), ".service-init-").unwrap();
+        std::fs::write(staging.path().join("candidate"), "synthetic").unwrap();
+        let target = temp.path().join("destination");
+        let replaced = target.clone();
+        let retained = temp.path().join("retained-published");
+        let moved = retained.clone();
+        INIT_DESCRIPTOR_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some((
+                10,
+                Box::new(move || {
+                    std::fs::rename(&replaced, &moved).unwrap();
+                    std::fs::create_dir(&replaced).unwrap();
+                    std::fs::write(replaced.join("sentinel"), "replacement").unwrap();
+                }),
+            ));
+        });
+        assert!(publish_new_service_store(staging, &target, unsafe { libc::getegid() }).is_err());
+        assert_eq!(
+            std::fs::read_to_string(target.join("sentinel")).unwrap(),
+            "replacement"
+        );
+        assert_eq!(
+            std::fs::read_to_string(retained.join("candidate")).unwrap(),
+            "synthetic"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_file_publication_never_unlinks_recreated_temporary_name() {
+        use std::os::unix::fs::MetadataExt;
+        for fail_sync in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let old = temp.path().join(".service-file-fixture");
+            INIT_TEMPORARY_NAMES.with(|names| {
+                names
+                    .borrow_mut()
+                    .push(std::ffi::CString::new(".service-file-fixture").unwrap());
+            });
+            let sentinel = old.clone();
+            INIT_DESCRIPTOR_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some((
+                    15,
+                    Box::new(move || {
+                        std::fs::write(sentinel, "replacement").unwrap();
+                    }),
+                ));
+            });
+            if fail_sync {
+                INIT_PUBLICATION_FAULT.with(|fault| fault.set(2));
+            }
+            let target = temp.path().join("policy.toml");
+            let result = publish_noreplace(
+                &target,
+                b"candidate",
+                unsafe { libc::getegid() },
+                0o600,
+                || Ok(()),
+            );
+            if fail_sync {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "synthetic initialization interruption"
+                );
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), "replacement");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "candidate");
+            assert_eq!(std::fs::metadata(target).unwrap().nlink(), 1);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_file_recheck_failure_retains_private_temporary_and_original_error() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join(".service-file-fixture");
+        INIT_TEMPORARY_NAMES.with(|names| {
+            names
+                .borrow_mut()
+                .push(std::ffi::CString::new(".service-file-fixture").unwrap());
+        });
+        let target = temp.path().join("policy.toml");
+        let error = publish_noreplace(
+            &target,
+            b"candidate",
+            unsafe { libc::getegid() },
+            0o600,
+            || Err(std::io::Error::other("synthetic guard recheck denied").into()),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "synthetic guard recheck denied");
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "candidate");
+        assert_eq!(std::fs::metadata(&old).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(old).unwrap().nlink(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_file_no_clobber_and_unsupported_rename_never_use_link_unlink_fallback() {
+        use std::os::unix::fs::MetadataExt;
+        for unsupported in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let old = temp.path().join(".service-file-fixture");
+            INIT_TEMPORARY_NAMES.with(|names| {
+                names
+                    .borrow_mut()
+                    .push(std::ffi::CString::new(".service-file-fixture").unwrap());
+            });
+            let target = temp.path().join("policy.toml");
+            if unsupported {
+                INIT_PUBLICATION_FAULT.with(|fault| fault.set(3));
+            } else {
+                std::fs::write(&target, "existing").unwrap();
+            }
+            let error = publish_noreplace(
+                &target,
+                b"candidate",
+                unsafe { libc::getegid() },
+                0o600,
+                || Ok(()),
+            )
+            .unwrap_err();
+            let RevvaultError::Io(error) = error else {
+                panic!("original syscall error lost")
+            };
+            assert_eq!(
+                error.kind(),
+                if unsupported {
+                    std::io::ErrorKind::Unsupported
+                } else {
+                    std::io::ErrorKind::AlreadyExists
+                }
+            );
+            if unsupported {
+                assert!(!target.exists());
+            } else {
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "existing");
+            }
+            assert_eq!(std::fs::read_to_string(&old).unwrap(), "candidate");
+            assert_eq!(std::fs::metadata(old).unwrap().nlink(), 1);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_file_replaced_source_is_not_published_or_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join(".service-file-fixture");
+        let moved = temp.path().join("retained-original");
+        INIT_TEMPORARY_NAMES.with(|names| {
+            names
+                .borrow_mut()
+                .push(std::ffi::CString::new(".service-file-fixture").unwrap());
+        });
+        let source = old.clone();
+        let retained = moved.clone();
+        INIT_DESCRIPTOR_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some((
+                11,
+                Box::new(move || {
+                    std::fs::rename(&source, &retained).unwrap();
+                    std::fs::write(&source, "replacement").unwrap();
+                }),
+            ));
+        });
+        let target = temp.path().join("policy.toml");
+        assert!(publish_noreplace(
+            &target,
+            b"candidate",
+            unsafe { libc::getegid() },
+            0o600,
+            || Ok(())
+        )
+        .is_err());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read_to_string(old).unwrap(), "replacement");
+        assert_eq!(std::fs::read_to_string(moved).unwrap(), "candidate");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_file_replaced_target_is_not_accepted_or_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("policy.toml");
+        let replaced = target.clone();
+        let moved = temp.path().join("retained-published");
+        let retained = moved.clone();
+        INIT_DESCRIPTOR_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some((
+                15,
+                Box::new(move || {
+                    std::fs::rename(&replaced, &retained).unwrap();
+                    std::fs::write(replaced, "replacement").unwrap();
+                }),
+            ));
+        });
+        assert!(publish_noreplace(
+            &target,
+            b"candidate",
+            unsafe { libc::getegid() },
+            0o600,
+            || Ok(())
+        )
+        .is_err());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "replacement");
+        assert_eq!(std::fs::read_to_string(moved).unwrap(), "candidate");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_file_publication_applies_exact_mode_and_gid_to_held_inode() {
+        use std::os::unix::fs::MetadataExt;
+        for mode in [0o600, 0o640, 0o644] {
+            let temp = tempfile::tempdir().unwrap();
+            let target = temp.path().join("artifact");
+            let gid = unsafe { libc::getegid() };
+            publish_noreplace(&target, b"candidate", gid, mode, || Ok(())).unwrap();
+            let metadata = std::fs::metadata(&target).unwrap();
+            assert_eq!(metadata.mode() & 0o7777, mode);
+            assert_eq!(metadata.gid(), gid);
+            assert_eq!(metadata.nlink(), 1);
+            assert_eq!(std::fs::read_to_string(target).unwrap(), "candidate");
+        }
     }
     use secrecy::ExposeSecret as _;
 

@@ -293,6 +293,40 @@ fn native_service_provisioning_and_kernel_denial() {
     );
     assert!(!Path::new("/var/lib/revvault/services").exists());
     let unobserved_request = request_file(input, "initialize", None, None);
+    let mut inherited_async = Command::new("/usr/local/bin/revvault");
+    inherited_async
+        .args([
+            "--json",
+            "init",
+            "--service-policy",
+            input.to_str().unwrap(),
+            "--service-request",
+            &unobserved_request,
+        ])
+        .stdin(Stdio::null());
+    unsafe {
+        inherited_async.pre_exec(|| {
+            // Deliberately survive exec: this is synthetic inherited kernel state,
+            // not a production test selector or a credential-bearing descriptor.
+            if libc::eventfd(0, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let denied_profile = inherited_async.output().unwrap();
+    assert!(!denied_profile.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied_profile.stderr).contains("revvault_service_request_denied")
+    );
+    assert!(
+        !Path::new("/var/lib/revvault/requests").exists(),
+        "profile denial created a request journal"
+    );
+    assert!(
+        !Path::new("/var/lib/revvault/services").exists(),
+        "profile denial changed custody"
+    );
     assert_request_status(input, &unobserved_request, "unobserved");
     assert!(!Path::new("/var/lib/revvault/requests").exists());
     let command_bytes = fs::read(COMMAND).unwrap();
@@ -502,6 +536,105 @@ fn native_service_provisioning_and_kernel_denial() {
     assert!(init_service_vault(input).is_err());
     assert_eq!(fs::read(&plan.identity_file).unwrap(), original_identity);
     assert_eq!(fs::read(&plan.policy_file).unwrap(), original_policy);
+    // A separate fresh synthetic principal proves successful CLI initialize under
+    // the same profile, without removing the primary interruption/recovery cases.
+    command_success(
+        "/usr/sbin/groupadd",
+        &["--gid", "19011", "revealfleet-initialize-fixture"],
+    );
+    command_success(
+        "/usr/sbin/useradd",
+        &[
+            "--uid",
+            "19011",
+            "--gid",
+            "19011",
+            "--no-create-home",
+            "--shell",
+            "/usr/sbin/nologin",
+            "revealfleet-initialize-fixture",
+        ],
+    );
+    let mut fresh_policy = policy.clone();
+    fresh_policy.uid = 19011;
+    let fresh_input = Path::new("/root/revealfleet-initialize-fixture.toml");
+    fs::write(fresh_input, toml::to_string(&fresh_policy).unwrap()).unwrap();
+    let fresh_request = request_file(fresh_input, "initialize", None, None);
+    let initialized = Command::new("/usr/local/bin/revvault")
+        .args([
+            "--json",
+            "init",
+            "--service-policy",
+            fresh_input.to_str().unwrap(),
+            "--service-request",
+            &fresh_request,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        initialized.status.success(),
+        "fresh CLI initialization failed: {}",
+        String::from_utf8_lossy(&initialized.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&initialized.stdout).unwrap()["status"],
+        "service_initialized"
+    );
+    assert_request_status(fresh_input, &fresh_request, "local_completion_observed");
+    let fresh_plan = service_init_plan(&fresh_policy).unwrap();
+    assert!(fresh_plan.identity_file.is_file());
+    assert!(fresh_plan.policy_file.is_file());
+    // The imported write may happen before final validation. Unexpected custody
+    // must leave this request held, never manufacture completion or claim rollback.
+    let unexpected = fresh_plan
+        .store_dir
+        .parent()
+        .unwrap()
+        .join("unexpected-custody");
+    fs::write(&unexpected, b"synthetic unexpected custody").unwrap();
+    let held_import = request_file(
+        fresh_input,
+        "import",
+        Some("revealfleet/publisher/synthetic-key"),
+        None,
+    );
+    let mut held_child = Command::new("/usr/local/bin/revvault")
+        .args([
+            "set",
+            "--service-uid",
+            "19011",
+            "--service-request",
+            &held_import,
+            "revealfleet/publisher/synthetic-key",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    held_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"synthetic-held-import")
+        .unwrap();
+    let held_output = held_child.wait_with_output().unwrap();
+    assert!(
+        !held_output.status.success(),
+        "unexpected custody incorrectly completed import"
+    );
+    assert_request_status(fresh_input, &held_import, "held");
+    let held_descriptor: serde_json::Value =
+        serde_json::from_slice(&fs::read(&held_import).unwrap()).unwrap();
+    let held_id = held_descriptor["request_id"].as_str().unwrap();
+    assert!(Path::new(&format!("/var/lib/revvault/requests/{held_id}.held.json")).exists());
+    assert!(!Path::new(&format!(
+        "/var/lib/revvault/requests/{held_id}.complete.json"
+    ))
+    .exists());
+    // Remove only this fixture-owned adverse input. The held request is never replayed.
+    fs::remove_file(unexpected).unwrap();
     // A policy published before a crash cannot admit a runtime until exact finalization.
     command_success(
         "/usr/sbin/groupadd",

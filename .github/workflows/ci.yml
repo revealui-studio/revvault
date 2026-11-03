@@ -56,24 +56,13 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
-      - name: Build maintained disposable fixture
-        run: docker build -f crates/core/tests/service-provisioning.Dockerfile -t revealfleet-vault-native-tests .
-      - name: Prepare synthetic custody and verify replacement
-        shell: bash
-        run: |
-          set -euo pipefail
-          volume="revealfleet-custody-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          recovery_volume="revealfleet-recovery-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          authority_volume="revealfleet-recovery-authority-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          restore_volume="revealfleet-restored-custody-test-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          docker volume create "$volume" >/dev/null
-          trap 'docker volume rm "$volume" "$recovery_volume" "$authority_volume" "$restore_volume" >/dev/null' EXIT
-          docker volume create "$recovery_volume" >/dev/null
-          docker volume create "$authority_volume" >/dev/null
-          docker volume create "$restore_volume" >/dev/null
-          docker run --rm --network none --cpus 2 --memory 2g --pids-limit 256 --mount "type=volume,src=$volume,dst=/var/lib/revvault" --mount "type=volume,src=$recovery_volume,dst=/root/revealfleet-backup-proof" --mount "type=volume,src=$authority_volume,dst=/root/revealfleet-recovery-authority" revealfleet-vault-native-tests
-          docker run --rm --network none --cpus 2 --memory 2g --pids-limit 256 --mount "type=volume,src=$volume,dst=/var/lib/revvault" --env REVEALFLEET_NATIVE_SERVICE_REPLACEMENT=1 revealfleet-vault-native-tests
-          docker run --rm --network none --cpus 2 --memory 2g --pids-limit 256 --mount "type=volume,src=$restore_volume,dst=/var/lib/revvault" --mount "type=volume,src=$recovery_volume,dst=/root/revealfleet-backup-proof,readonly" --mount "type=volume,src=$authority_volume,dst=/root/revealfleet-recovery-authority,readonly" --env REVEALFLEET_NATIVE_SERVICE_RESTORE=1 revealfleet-vault-native-tests
+      - name: Verify native fixture lifecycle without Docker
+        run: python3 -B -m unittest discover -s crates/core/tests -p test_service_provisioning_driver.py -v
+      - name: Build and run maintained native custody lifecycle
+        run: python3 crates/core/tests/service_provisioning_driver.py run
+      - name: Reconcile original native fixture on failure or interruption
+        if: ${{ always() }}
+        run: python3 crates/core/tests/service_provisioning_driver.py reconcile
 
   fmt:
     name: cargo fmt --check

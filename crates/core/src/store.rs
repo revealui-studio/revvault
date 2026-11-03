@@ -191,7 +191,7 @@ impl PassageStore {
         if let Some(guard) = admission {
             guard.recheck()?;
         }
-        self.write_ciphertext(&file_path, &ciphertext, false)?;
+        self.write_ciphertext(&file_path, &ciphertext, false, admission)?;
         Ok(())
     }
 
@@ -206,7 +206,7 @@ impl PassageStore {
         }
 
         let ciphertext = crypto::encrypt(plaintext, &self.recipients)?;
-        self.write_ciphertext(&file_path, &ciphertext, true)?;
+        self.write_ciphertext(&file_path, &ciphertext, true, None)?;
         Ok(())
     }
 
@@ -215,7 +215,42 @@ impl PassageStore {
         destination: &Path,
         ciphertext: &[u8],
         overwrite: bool,
+        admission: Option<&crate::service::receiver::ServiceMutationGuard<'_>>,
     ) -> Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = admission;
+        if self.service.is_some() && self.service_import_path.is_none() {
+            return Err(RevvaultError::Other(anyhow::anyhow!(
+                "revvault_service_capability_denied"
+            )));
+        }
+        if self.service_import_path.is_some() {
+            #[cfg(target_os = "linux")]
+            {
+                if overwrite || !root_import_caller() {
+                    return Err(RevvaultError::Other(anyhow::anyhow!(
+                        "revvault_service_capability_denied"
+                    )));
+                }
+                let uid = self
+                    .service
+                    .as_ref()
+                    .ok_or_else(|| {
+                        RevvaultError::Other(anyhow::anyhow!("revvault_service_capability_denied"))
+                    })?
+                    .uid;
+                let guard = admission.ok_or_else(|| {
+                    RevvaultError::Other(anyhow::anyhow!("revvault_service_request_denied"))
+                })?;
+                return crate::init::publish_noreplace(destination, ciphertext, uid, 0o640, || {
+                    guard.recheck()
+                });
+            }
+            #[cfg(not(target_os = "linux"))]
+            return Err(RevvaultError::Other(anyhow::anyhow!(
+                "revvault_service_capability_denied"
+            )));
+        }
         if self.service.is_none() {
             crate::service::assert_personal_path(destination)?;
         }
@@ -224,17 +259,6 @@ impl PassageStore {
             .ok_or_else(|| RevvaultError::InvalidPath("missing parent".into()))?;
         let mut pending = tempfile::NamedTempFile::new_in(parent)?;
         pending.write_all(ciphertext)?;
-        #[cfg(unix)]
-        if self.service_import_path.is_some() {
-            let uid = self
-                .service
-                .as_ref()
-                .ok_or_else(|| {
-                    RevvaultError::Other(anyhow::anyhow!("revvault_service_capability_denied"))
-                })?
-                .uid;
-            set_import_permissions(pending.as_file(), uid, 0o640)?;
-        }
         pending.as_file().sync_all()?;
         if overwrite {
             pending.persist(destination).map_err(|error| error.error)?;
@@ -278,7 +302,17 @@ impl PassageStore {
                 match std::fs::symlink_metadata(&current) {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         std::fs::DirBuilder::new().mode(0o700).create(&current)?;
-                        set_import_permissions(&std::fs::File::open(&current)?, uid, 0o750)?;
+                        let directory = std::fs::File::open(&current)?;
+                        set_import_permissions(&directory, uid, 0o750)?;
+                        // Persist each new directory's metadata and the entry
+                        // linking it from its parent before descending. Flushing
+                        // only the final ciphertext parent cannot make the
+                        // complete newly created path durable.
+                        directory.sync_all()?;
+                        std::fs::File::open(current.parent().ok_or_else(|| {
+                            RevvaultError::InvalidPath("missing service parent".into())
+                        })?)?
+                        .sync_all()?;
                     }
                     Err(error) => return Err(error.into()),
                     Ok(_) => {}
@@ -556,6 +590,38 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             assert!(PassageStore::open_service_import(19001, "revealfleet/publisher/key").is_err());
         }
+    }
+
+    #[test]
+    fn service_ciphertext_writer_never_falls_back_to_personal_or_unguarded_publication() {
+        let (_dir, mut store) = setup_temp_store();
+        store.service = Some(crate::service::ServicePolicy {
+            version: 1,
+            uid: 19001,
+            command: vec!["/usr/bin/true".into()],
+            environment: std::collections::BTreeMap::new(),
+            secrets: std::collections::BTreeMap::from([(
+                "KEY".into(),
+                "revealfleet/publisher/key".into(),
+            )]),
+        });
+        let target = store.store_dir().join("synthetic.age");
+        let before = std::fs::read_dir(store.store_dir()).unwrap().count();
+        assert!(store
+            .write_ciphertext(&target, b"synthetic", false, None)
+            .is_err());
+        store.service_import_path = Some("revealfleet/publisher/key".into());
+        assert!(store
+            .write_ciphertext(&target, b"synthetic", true, None)
+            .is_err());
+        assert!(store
+            .write_ciphertext(&target, b"synthetic", false, None)
+            .is_err());
+        assert!(!target.exists());
+        assert_eq!(
+            std::fs::read_dir(store.store_dir()).unwrap().count(),
+            before
+        );
     }
 
     #[test]

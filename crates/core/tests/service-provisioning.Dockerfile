@@ -4,7 +4,6 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN --mount=type=cache,id=revealfleet-native-cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=revealfleet-native-cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=revealfleet-native-cargo-target,target=/app/target \
     cargo build -p revvault-cli --locked --jobs 2 \
     && cargo test -p revvault-core --locked --jobs 2 --features native-service-tests \
        --test service_provisioning_native --no-run --message-format=json > /tmp/revealfleet-native-artifacts.json \
