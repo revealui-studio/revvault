@@ -119,8 +119,11 @@ The CI job and local validation share the fixed fixture owner:
 Cargo/crates build inputs, builds the existing Dockerfile, and runs its exact
 image ID. It accepts no arbitrary image, command, host mount or endpoint. The
 configured local Linux Docker Engine context and daemon identity are retained
-and rechecked. The receiver profile requires native Linux x86_64: the engine and
-image architectures are verified, with a fixed `linux/amd64` fixture target and
+and rechecked. Image identity checks include the exact image's inherited labels merged with
+fixture labels. Unexpected labels or fixture-namespace labels in the image deny;
+the image metadata is checked before resource creation and again before
+container binding or retirement. The receiver profile requires native Linux x86_64:
+engine and image architectures are verified, with a fixed `linux/amd64` fixture target and
 no platform environment override or implicit emulation acceptance. The complete
 captured source manifest is rechecked before building. Original container IDs,
 volume creation identities, source digest,

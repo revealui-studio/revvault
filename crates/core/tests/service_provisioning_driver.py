@@ -803,9 +803,24 @@ class Fixture:
             self.journal.check_lock()
         self.engine.current(self.state["engine"])
 
-    def labels(self, role):
-        return {LABEL: self.state["run"], LABEL + ".role": role,
-                LABEL + ".source": self.state["source"]}
+    def labels(self, role, *, image=False):
+        labels = {LABEL: self.state["run"], LABEL + ".role": role,
+                  LABEL + ".source": self.state["source"]}
+        if not image:
+            return labels
+        # Docker merges immutable image labels with create-time labels. Derive
+        # the full expected set from the journaled image ID, never from the
+        # container being considered for adoption/retirement.
+        actual = self.engine.inspect("image", self.state["image"])
+        need(actual["Id"] == self.state["image"], "image_identity_changed")
+        inherited = actual["Config"].get("Labels")
+        if inherited is None:
+            inherited = {}
+        need(type(inherited) is dict and all(type(k) is str and type(v) is str
+                                            for k, v in inherited.items()), "image_labels_invalid")
+        need(not any(k == LABEL or k.startswith(LABEL + ".") for k in inherited),
+             "image_fixture_label_conflict")
+        return {**inherited, **labels}
 
     def name(self, role):
         return PREFIX + "-" + self.state["run"] + "-" + role
@@ -827,10 +842,11 @@ class Fixture:
     def container(self, stage):
         row = self.state["containers"][stage]
         need(row["name"] == self.name(stage), "container_name_changed")
+        expected_labels = self.labels(stage, image=True)
         actual = self.engine.inspect("container", row["id"] or row["name"])
         need(re.fullmatch("[a-f0-9]{64}", actual["Id"]), "invalid_container_id")
         need(actual["Name"] == "/" + row["name"]
-             and actual["Config"]["Labels"] == self.labels(stage)
+             and actual["Config"]["Labels"] == expected_labels
              and actual["Image"] == self.state["image"]
              and actual["Config"]["Entrypoint"] == [ENTRYPOINT]
              and actual["Config"]["Cmd"] == ["--nocapture"]
@@ -908,6 +924,8 @@ class Fixture:
         self.save()
 
     def execute(self, run_directory):
+        self.check_engine()
+        self.labels("original", image=True)  # Reject unusable images before resource creation.
         for role in ROLES:
             self.check_engine()
             row = {"name": self.name(role), "identity": None, "removed": False}

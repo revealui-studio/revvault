@@ -67,11 +67,15 @@ class FakeEngine:
         self.lose_remove = False
         self.exit_code = 0
         self.log_override = None
+        self.image_labels = {"org.opencontainers.image.source": "https://github.com/rust-lang/docker-rust"}
+        self.image_id = "sha256:" + "c" * 64
 
     def current(self, expected):
         driver.need(self.identity == expected, "docker_identity_changed")
 
     def inspect(self, kind, identifier):
+        if kind == "image":
+            return {"Id": self.image_id, "Config": {"Labels": copy.deepcopy(self.image_labels)}}
         rows = self.volumes if kind == "volume" else self.containers
         if identifier in rows:
             return copy.deepcopy(rows[identifier])
@@ -92,6 +96,7 @@ class FakeEngine:
             name = args[args.index("--name") + 1]
             identifier = driver.digest(name.encode())
             labels = dict(args[i+1].split("=", 1) for i, value in enumerate(args) if value == "--label")
+            labels = {**(self.image_labels or {}), **labels}
             mounts = []
             for i, value in enumerate(args):
                 if value == "--mount":
@@ -246,6 +251,60 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaisesRegex(driver.Hold, "container_identity_changed"):
             self.fixture.reconcile()
         self.assertFalse(any(call[0] in {"stop", "kill", "rm"} for call in self.engine.calls[before:]))
+
+    def test_unexpected_inherited_label_change_cannot_authorize_retirement(self):
+        self.interrupted()
+        row = next(iter(self.engine.containers.values()))
+        row["Config"]["Labels"]["org.opencontainers.image.source"] = "foreign"
+        before = len(self.engine.calls)
+        with self.assertRaisesRegex(driver.Hold, "container_identity_changed"):
+            self.fixture.reconcile()
+        self.assertFalse(any(c[0] in {"stop", "kill", "rm"} for c in self.engine.calls[before:]))
+
+    def test_image_with_fixture_namespace_label_is_rejected(self):
+        for key in (driver.LABEL, driver.LABEL + ".role"):
+            with self.subTest(key=key):
+                self.engine.image_labels = {key: "foreign"}
+                with self.assertRaisesRegex(driver.Hold, "image_fixture_label_conflict"):
+                    self.fixture.execute(self.directory)
+                self.assertFalse(self.engine.calls)
+
+    def test_malformed_image_labels_fail_before_creation(self):
+        for labels in ([], {"source": None}, {1: "source"}):
+            with self.subTest(labels=labels):
+                self.engine.image_labels = labels
+                with self.assertRaisesRegex(driver.Hold, "image_labels_invalid"):
+                    self.fixture.execute(self.directory)
+                self.assertFalse(self.engine.calls)
+
+    def test_invalid_image_metadata_cannot_adopt_or_retire_original(self):
+        self.interrupted()
+        self.state["containers"]["original"]["id"] = None
+        self.engine.image_labels = {"source": False}
+        before = len(self.engine.calls)
+        with self.assertRaisesRegex(driver.Hold, "image_labels_invalid"):
+            self.fixture.reconcile()
+        self.assertIsNone(self.state["containers"]["original"]["id"])
+        self.assertFalse(any(c[0] in {"stop", "kill", "rm"} for c in self.engine.calls[before:]))
+
+    def test_changed_image_inspection_is_rejected(self):
+        self.engine.image_id = "sha256:" + "d" * 64
+        with self.assertRaisesRegex(driver.Hold, "image_identity_changed"):
+            self.fixture.execute(self.directory)
+        self.assertFalse(any(c[0] == "start" for c in self.engine.calls))
+
+    def test_image_without_labels_uses_only_fixture_labels(self):
+        self.engine.image_labels = None
+        self.fixture.execute(self.directory)
+        self.assertEqual(self.state["status"], "PASS")
+
+    def test_unexpected_extra_container_label_cannot_authorize_retirement(self):
+        self.interrupted()
+        next(iter(self.engine.containers.values()))["Config"]["Labels"]["extra"] = "foreign"
+        before = len(self.engine.calls)
+        with self.assertRaisesRegex(driver.Hold, "container_identity_changed"):
+            self.fixture.reconcile()
+        self.assertFalse(any(c[0] in {"stop", "kill", "rm"} for c in self.engine.calls[before:]))
 
     def test_changed_daemon_cannot_receive_retirement_commands(self):
         self.interrupted()
