@@ -53,9 +53,9 @@ ignore = [
   # not built. The x25519 path is unaffected. The fix needs
   # curve25519-dalek 5.1.0, ed25519-dalek 3.0.0, and age/x25519 graph
   # work, tracked as a follow-up.
-  # EXPIRES 2027-01-28 (enforced by cargo-deny expires and by the
+  # EXPIRES 2027-01-28 (enforced by cargo-deny expiry and by the
   # stale-ignore guard in ci.yml).
-  { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend compiles only on nightly; revvault pins stable with no avx512 RUSTFLAGS; x25519 path unaffected; fix requires curve25519-dalek 5.1.0, ed25519-dalek 3.0.0, and age/x25519 graph work, tracked as follow-up", expires = "2027-01-28" },
+  { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend compiles only on nightly; revvault pins stable with no avx512 RUSTFLAGS; x25519 path unaffected; fix requires curve25519-dalek 5.1.0, ed25519-dalek 3.0.0, and age/x25519 graph work, tracked as follow-up", expiry = "2027-01-28" },
 ]
 
 [licenses]
