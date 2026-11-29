@@ -27,7 +27,9 @@ ed25519-dalek = { version = "2.2", features = ["rand_core", "pkcs8", "pem"] }
 sha2 = "0.10"
 rand_core = "0.6"
 toml = "1.0"
-chrono = { version = "0.4", features = ["serde"] }
+# RFC 3339 timestamps. Replaces chrono (unmaintained, RUSTSEC-2026-0543).
+# Already in the lockfile through tauri, so this adds no new crate.
+time = { version = "0.3.47", default-features = false, features = ["std"] }
 thiserror = "2"
 dirs = "6"
 fuzzy-matcher = "0.3"

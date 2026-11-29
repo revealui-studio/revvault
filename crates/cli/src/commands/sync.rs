@@ -4,7 +4,6 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context};
-use chrono::Utc;
 use clap::Args;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -845,7 +844,7 @@ async fn push_mode(
                                 store,
                                 &AuditEntry {
                                     verified_scope: None,
-                                    timestamp: Utc::now().to_rfc3339(),
+                                    timestamp: revvault_core::timestamp::now_rfc3339(),
                                     action: "drop-shape".to_string(),
                                     project: project_name.clone(),
                                     key: entry.key.clone(),
@@ -888,7 +887,7 @@ async fn push_mode(
                             store,
                             &AuditEntry {
                                 verified_scope,
-                                timestamp: Utc::now().to_rfc3339(),
+                                timestamp: revvault_core::timestamp::now_rfc3339(),
                                 action: "create".to_string(),
                                 project: project_name.clone(),
                                 key: entry.key.clone(),
@@ -910,7 +909,7 @@ async fn push_mode(
                                 store,
                                 &AuditEntry {
                                     verified_scope: None,
-                                    timestamp: Utc::now().to_rfc3339(),
+                                    timestamp: revvault_core::timestamp::now_rfc3339(),
                                     action: "drop-shape".to_string(),
                                     project: project_name.clone(),
                                     key: entry.key.clone(),
@@ -958,7 +957,7 @@ async fn push_mode(
                                     &AuditEntry {
                                     verified_scope: Some(ScopeReceipt::updated(remote,
                                             if project_cfg.manages_targets(&entry.key) { &project_cfg.targets } else { &remote.target })),
-                                        timestamp: Utc::now().to_rfc3339(),
+                                        timestamp: revvault_core::timestamp::now_rfc3339(),
                                         action: "update".to_string(),
                                         project: project_name.clone(),
                                         key: entry.key.clone(),
@@ -978,7 +977,7 @@ async fn push_mode(
                             store,
                             &AuditEntry {
                                 verified_scope: None,
-                                timestamp: Utc::now().to_rfc3339(),
+                                timestamp: revvault_core::timestamp::now_rfc3339(),
                                 action: "match".to_string(),
                                 project: project_name.clone(),
                                 key: entry.key.clone(),
@@ -1003,7 +1002,7 @@ async fn push_mode(
                                 store,
                                 &AuditEntry {
                                     verified_scope: None,
-                                    timestamp: Utc::now().to_rfc3339(),
+                                    timestamp: revvault_core::timestamp::now_rfc3339(),
                                     action: "drop-shape".to_string(),
                                     project: project_name.clone(),
                                     key: entry.key.clone(),
@@ -1212,7 +1211,7 @@ async fn push_mode_fly(
                         store,
                         &AuditEntry {
                             verified_scope: None,
-                            timestamp: Utc::now().to_rfc3339(),
+                            timestamp: revvault_core::timestamp::now_rfc3339(),
                             action: "set-fly".to_string(),
                             project: app_cfg.app.clone(),
                             key: key.clone(),
