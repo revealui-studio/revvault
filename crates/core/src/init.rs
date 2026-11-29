@@ -3,7 +3,6 @@
 use std::path::{Path, PathBuf};
 
 use age::x25519;
-use chrono::Utc;
 use secrecy::ExposeSecret as _;
 
 use crate::error::{Result, RevvaultError};
@@ -88,7 +87,7 @@ fn generate_and_write_identity(path: &Path) -> Result<String> {
 
     let identity = x25519::Identity::generate();
     let public_key = identity.to_public().to_string();
-    let created_at = Utc::now().to_rfc3339();
+    let created_at = crate::timestamp::now_rfc3339();
 
     let contents = format!(
         "# created: {created_at}\n# public key: {public_key}\n{}\n",

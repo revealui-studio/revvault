@@ -37,6 +37,15 @@ ignore = [
   # maintained drop-in replacement is wired upstream yet; revisit when the
   # transitive dependency tree drops it.
   { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 unmaintained; compile-time-only transitive proc-macro (via age), absent from the runtime binary, no runtime exposure" },
+  # RUSTSEC-2026-0374: basic-toml is unmaintained (no fixed release). It is
+  # pulled in only at compile time: age -> i18n-embed / i18n-embed-fl ->
+  # i18n-embed-impl and i18n-config (proc-macros that read i18n.toml during
+  # the build). It is not linked into the runtime binary, so there is no
+  # runtime exposure. Latest age 0.12.1 and i18n-config 0.4.8 still depend
+  # on it, so no upgrade removes it today.
+  # REVIEW BY 2027-03-01, or sooner when age or i18n-config drops basic-toml;
+  # then delete this entry.
+  { id = "RUSTSEC-2026-0374", reason = "basic-toml unmaintained; compile-time-only via age i18n proc-macros, absent from the runtime binary; review by 2027-03-01" },
 ]
 
 [licenses]
