@@ -18,7 +18,6 @@
 
 use std::io::Write as _;
 
-use chrono::Utc;
 use secrecy::{ExposeSecret as _, SecretString};
 
 use crate::rotation::config::ProviderConfig;
@@ -538,7 +537,7 @@ fn append_log(
         .open(&log_path)?;
 
     let entry = RotationLogEntry {
-        timestamp: Utc::now().to_rfc3339(),
+        timestamp: crate::timestamp::now_rfc3339(),
         provider: provider.to_string(),
         secret_path: secret_path.to_string(),
         new_key_id: new_key_id.clone(),

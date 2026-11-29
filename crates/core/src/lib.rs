@@ -13,6 +13,7 @@ pub mod namespace;
 pub mod rotation;
 pub mod store;
 pub mod sync;
+pub mod timestamp;
 
 pub use config::Config;
 pub use error::RevvaultError;
