@@ -24,4 +24,16 @@ ignore = [
     # entries, and delete the guard step.
     "RUSTSEC-2026-0194",
     "RUSTSEC-2026-0195",
+    # RUSTSEC-2026-0620: Scalar Multiplication Arithmetic Bug in the
+    # AVX-512 backend of curve25519-dalek 1.1.0 through 5.0.0 inclusive.
+    # The AVX-512 backend compiles only on nightly. This repo pins stable
+    # rustc and does not set avx512 RUSTFLAGS, so the affected backend is
+    # not built. The x25519 path is unaffected. The fix needs
+    # curve25519-dalek 5.1.0, ed25519-dalek 3.0.0, and age/x25519 graph
+    # work, tracked as a follow-up.
+    # EXPIRES 2027-01-28. Removal is enforced by the stale-ignore guard
+    # for RUSTSEC-2026-0620 in ci.yml. After that date, or once the
+    # dalek 5 upgrade lands, delete this entry, the deny.toml ignore,
+    # and the guard step.
+    "RUSTSEC-2026-0620",
 ]
