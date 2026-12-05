@@ -9,9 +9,19 @@ rust-version = "1.88"
 license = "MIT"
 authors = ["Joshua Vaughn <joshua.v.dev@gmail.com>"]
 
+# age 0.13 deprecates the classic X25519 recipient and identity types in favor
+# of post-quantum ones (age::pq). Moving the vault to post-quantum identities
+# changes the on-disk identity and recipient format, so it is a separate
+# decision. The classic X25519 types keep working and stay wire-compatible
+# with existing vaults.
+# revvault-core and revvault-cli opt in with `[lints] workspace = true`.
+# Revisit when the vault moves to post-quantum identities.
+[workspace.lints.rust]
+deprecated = "allow"
+
 [workspace.dependencies]
 revvault-core = { version = "0.5", path = "crates/core" }
-age = { version = "0.11", features = ["armor"] }
+age = { version = "0.13", features = ["armor"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
@@ -23,9 +33,9 @@ arboard = "3"
 rand = "0.10"
 hex = "0.4"
 uuid = { version = "1", features = ["v4"] }
-ed25519-dalek = { version = "2.2", features = ["rand_core", "pkcs8", "pem"] }
+ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pkcs8", "pem"] }
 sha2 = "0.10"
-rand_core = "0.6"
+rand_core = "0.10"
 toml = "1.0"
 # RFC 3339 timestamps. Replaces chrono (unmaintained, RUSTSEC-2026-0543).
 # Already in the lockfile through tauri, so this adds no new crate.

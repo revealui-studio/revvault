@@ -7,6 +7,9 @@ license.workspace = true
 authors.workspace = true
 description = "CLI for Revvault — age-encrypted secret manager"
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "revvault"
 path = "src/main.rs"

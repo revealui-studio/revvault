@@ -7,6 +7,9 @@ license.workspace = true
 authors.workspace = true
 description = "Shared vault library for Revvault — age-encrypted secret store"
 
+[lints]
+workspace = true
+
 [features]
 native-service-tests = []
 
