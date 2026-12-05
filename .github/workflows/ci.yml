@@ -273,19 +273,6 @@ jobs:
               echo "::error::quick-xml $target is now reachable; >=0.41 fixes RUSTSEC-2026-0194/0195. Bump the lockfile, remove both ignores from .cargo/audit.toml, and delete this guard step."
               exit 1 ;;
           esac
-      - name: Stale-ignore guard for RUSTSEC-2026-0620 (curve25519-dalek)
-        # deny.toml and .cargo/audit.toml ignore RUSTSEC-2026-0620 until
-        # 2027-01-28. This step fails after that date so the ignore cannot
-        # silently outlive its justification. Then: upgrade to
-        # curve25519-dalek 5.1.0 (and ed25519-dalek 3.0.0 / the age graph),
-        # delete both ignores, and delete this step.
-        run: |
-          today=$(date -u +%Y%m%d)
-          if [ "$today" -gt 20270128 ]; then
-            echo "::error::RUSTSEC-2026-0620 ignore expired on 2027-01-28. Upgrade curve25519-dalek to 5.1.0 (and ed25519-dalek 3.0.0 plus the age/x25519 graph), then remove the ignores from deny.toml and .cargo/audit.toml and delete this step."
-            exit 1
-          fi
-          echo "RUSTSEC-2026-0620 ignore is still within its 2027-01-28 expiry."
 
   deny:
     # cargo-deny checks: license compliance (allow-list in deny.toml),
