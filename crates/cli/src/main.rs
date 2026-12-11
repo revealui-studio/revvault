@@ -107,7 +107,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Migrate(args) => commands::migrate::run(args),
         Commands::Rotate(args) => commands::rotate::run(args).await,
-        Commands::RotationPromote(args) => commands::rotation_promote::run(args),
+        Commands::RotationPromote(args) => commands::rotation_promote::run(args).await,
         Commands::RotationVerify(args) => commands::rotation_verify::run(args),
         Commands::RotationStatus => commands::rotate::status(),
         Commands::Sync(args) => commands::sync::run(args, json).await,
