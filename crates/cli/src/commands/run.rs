@@ -68,6 +68,7 @@ fn load_namespace(ns: &str, public_only: bool) -> anyhow::Result<HashMap<String,
     let args = export_env::ExportEnvArgs {
         path,
         public_only: force_public,
+        format: export_env::EnvFormat::Env,
     };
     let vars = export_env::load_env_vars(&args)?;
     Ok(vars.into_iter().collect())
