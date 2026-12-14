@@ -7,6 +7,9 @@ license.workspace = true
 authors.workspace = true
 description = "CLI for Revvault — age-encrypted secret manager"
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "revvault"
 path = "src/main.rs"
@@ -23,7 +26,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true }
 toml = { workspace = true }
-chrono = { workspace = true }
 clap_complete = "4"
 rpassword = "7"
 tempfile = "3"

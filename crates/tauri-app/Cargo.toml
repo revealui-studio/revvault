@@ -7,6 +7,9 @@ license.workspace = true
 authors.workspace = true
 description = "Tauri desktop app for Revvault"
 
+[lints]
+workspace = true
+
 [lib]
 name = "revvault_tauri_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]

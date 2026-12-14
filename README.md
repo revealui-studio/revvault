@@ -34,6 +34,17 @@ direnv allow  # or: nix develop
 cargo build --workspace
 ```
 
+The Nix shell and CI select Node26.13.1. The locked Nix package manager stays
+on pnpm10, matching the frontend CI policy; a future frontend `packageManager`
+pin must match the Nix package. Nix owns tools and native libraries inside the
+shell; the ordinary user shell can continue using nvm.
+
+Run `nix build --no-link .#checks.x86_64-linux.runtime` for a small Node/ABI147,
+ESM and package-manager resolution check. Estimate the full Rust/Tauri/Mesa
+closure with `nix build --dry-run .#devShells.x86_64-linux.default` before
+realizing it when WSL space is reserved for recovery. Neither command activates
+a service or modifies the vault.
+
 ### CLI Usage
 
 ```bash
@@ -103,6 +114,28 @@ revvault delete revealui/prod/stripe/secret-key
 # Shell completions
 revvault completions bash >> ~/.bashrc
 ```
+
+For a retryable single-secret conditional write, pipe the desired UTF-8 bytes to
+`revvault set <path> --operation-id <UUID> --expected-current-sha256 <SHA256>`.
+Use `--expected-absent` instead of a hash for creation. The hash describes the
+exact decrypted current bytes; conditional stdin preserves whitespace. Reuse
+an operation UUID only for the identical path, expected value and desired bytes.
+The command prints a secret-free JSON receipt. A committed retry reports
+`current_matches: false` if a later write replaced that operation's value; it
+never restores the older value.
+
+Conditional writes require Unix directory syncing. Interrupted prepared writes
+fence ordinary reads and writes until the identical operation retries; the
+journal and durable receipt are age-encrypted under the store's recipients.
+Completed receipts are retained indefinitely; there is no automatic cleanup,
+because removing a receipt would discard its operation's retry guarantee.
+Writers require writable coordination metadata under `.revvault`. On Unix,
+readers open an existing permanent lock read-only; historical read-only stores
+without coordination metadata fail closed until supported writable bootstrap.
+All maintained writers use the same OS lock, released automatically on process
+exit. External Passage writers do not participate in this protocol. This
+contract covers one leaf, not atomic promotion of several secrets.
+
 
 ### Desktop App
 

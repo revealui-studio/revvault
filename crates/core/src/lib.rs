@@ -11,8 +11,10 @@ pub mod import;
 pub mod init;
 pub mod namespace;
 pub mod rotation;
+pub mod service;
 pub mod store;
 pub mod sync;
+pub mod timestamp;
 
 pub use config::Config;
 pub use error::RevvaultError;

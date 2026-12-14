@@ -13,7 +13,8 @@
 use async_trait::async_trait;
 use ed25519_dalek::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use ed25519_dalek::SigningKey;
-use rand_core::OsRng;
+use rand::rngs::SysRng;
+use rand_core::UnwrapErr;
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
 
@@ -33,7 +34,7 @@ pub fn compute_key_id(public_key_pem: &str) -> String {
 ///
 /// Returns `(private_pem, public_pem, kid)` where `kid == compute_key_id(public_pem)`.
 pub fn generate_ed25519_keypair_pems() -> Result<(String, String, String)> {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::generate(&mut UnwrapErr(SysRng));
     // Default line ending is LF — matches Node `generateKeyPairSync` PEMs
     // used by the revealui license verifier.
     let line_ending = Default::default();

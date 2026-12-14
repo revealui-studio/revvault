@@ -98,7 +98,7 @@ impl PlaintextImporter {
         }
 
         let manifest = MigrationManifest {
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: crate::timestamp::now_rfc3339(),
             source_dir: self.source_dir.clone(),
             records: records.to_vec(),
         };
